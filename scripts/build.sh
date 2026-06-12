@@ -107,8 +107,8 @@ install_preload() {
     [yY] | [yY][eE][sS])
         echo ""
         print_info "Installing preload (requires root permissions)..."
-        # Use install.sh script since Makefile doesn't have install target
-        sudo "$SCRIPT_DIR/install.sh" install
+        # Install the binary that was just built, not a bundled release binary.
+        sudo env PRELOAD_BIN_DIR="$SOURCE_DIR" "$SCRIPT_DIR/install.sh" install
         print_success "Preload installed"
 
         echo ""

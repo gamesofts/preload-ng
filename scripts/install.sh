@@ -19,14 +19,16 @@ VAR_LIB="/usr/local/var/lib/preload"
 SYSTEMD_DIR="/etc/systemd/system"
 OPENRC_DIR="/etc/init.d"
 
-# Find the bin directory or source directory
+# Find the binary directory. PRELOAD_BIN_DIR is used by build.sh so installing
+# after a local build cannot accidentally copy an incompatible release binary.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-# Check bin/ first (if package), then preload-src/ (if built from source)
-if [ -f "$PROJECT_DIR/bin/preload" ]; then
-    BIN_DIR="$PROJECT_DIR/bin"
+if [ -n "${PRELOAD_BIN_DIR:-}" ]; then
+    BIN_DIR="$PRELOAD_BIN_DIR"
 elif [ -f "$PROJECT_DIR/preload-src/preload" ]; then
     BIN_DIR="$PROJECT_DIR/preload-src"
+elif [ -f "$PROJECT_DIR/bin/preload" ]; then
+    BIN_DIR="$PROJECT_DIR/bin"
 else
     BIN_DIR="$PROJECT_DIR/bin" # Default fallback
 fi
@@ -73,6 +75,16 @@ check_binary() {
 
     if [ ! -f "$BIN_DIR/preload.conf" ]; then
         print_error "Configuration file not found at: $BIN_DIR/preload.conf"
+        exit 1
+    fi
+
+    local version_output
+    if ! version_output=$("$BIN_DIR/preload" --version 2>&1); then
+        print_error "Binary at $BIN_DIR/preload cannot run on this system"
+        echo "$version_output"
+        echo ""
+        echo "Please rebuild on this target system, then install again:"
+        echo "  bash \"$SCRIPT_DIR/build.sh\""
         exit 1
     fi
 }
