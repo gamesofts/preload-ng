@@ -30,6 +30,7 @@
 #include "state.h"
 #include "context.h"
 
+#include <glib-unix.h>
 #include <signal.h>
 #include <grp.h>
 
@@ -93,38 +94,31 @@ sig_handler_sync (gpointer data)
     case SIGHUP:
       preload_conf_load (ctx->conffile, FALSE);
       preload_log_reopen (ctx->logfile);
-      break;
+      return G_SOURCE_CONTINUE;
     case SIGUSR1:
       preload_state_dump_log ();
       preload_conf_dump_log ();
-      break;
+      return G_SOURCE_CONTINUE;
     case SIGUSR2:
       preload_state_save (ctx->statefile);
-      break;
+      return G_SOURCE_CONTINUE;
     default: /* everything else is an exit request */
       g_message ("exit requested");
       g_main_loop_quit (ctx->main_loop);
-      break;
+      return G_SOURCE_REMOVE;
   }
-  return FALSE;
-}
-
-static void
-sig_handler (int sig)
-{
-  g_timeout_add (0, sig_handler_sync, GINT_TO_POINTER (sig));
 }
 
 static void
 set_sig_handlers (void)
 {
   /* trap key signals */
-  signal (SIGINT,  sig_handler);
-  signal (SIGQUIT, sig_handler);
-  signal (SIGTERM, sig_handler);
-  signal (SIGHUP,  sig_handler);
-  signal (SIGUSR1, sig_handler);
-  signal (SIGUSR2, sig_handler);
+  g_unix_signal_add (SIGINT,  sig_handler_sync, GINT_TO_POINTER (SIGINT));
+  g_unix_signal_add (SIGQUIT, sig_handler_sync, GINT_TO_POINTER (SIGQUIT));
+  g_unix_signal_add (SIGTERM, sig_handler_sync, GINT_TO_POINTER (SIGTERM));
+  g_unix_signal_add (SIGHUP,  sig_handler_sync, GINT_TO_POINTER (SIGHUP));
+  g_unix_signal_add (SIGUSR1, sig_handler_sync, GINT_TO_POINTER (SIGUSR1));
+  g_unix_signal_add (SIGUSR2, sig_handler_sync, GINT_TO_POINTER (SIGUSR2));
   signal (SIGPIPE, SIG_IGN);
 }
 
@@ -140,16 +134,18 @@ main (int argc, char **argv)
   
   preload_log_init (ctx->logfile);
   preload_conf_load (ctx->conffile, TRUE);
-  set_sig_handlers ();
   if (!ctx->foreground)
     daemonize ();
   if (0 > nice (ctx->nicelevel))
     g_warning ("%s", strerror (errno));
   g_debug ("starting up");
+  ctx->main_loop = g_main_loop_new (NULL, FALSE);
+  /* GLib signal sources run in the main context; install them after daemonizing
+   * and after the loop exists so exit signals can safely quit it. */
+  set_sig_handlers ();
   preload_state_load (ctx->statefile);
 
   /* main loop */
-  ctx->main_loop = g_main_loop_new (NULL, FALSE);
   preload_state_run (ctx->statefile);
   g_main_loop_run (ctx->main_loop);
 

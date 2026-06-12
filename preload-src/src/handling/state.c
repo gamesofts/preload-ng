@@ -243,10 +243,12 @@ void
 preload_state_run (const char *statefile)
 {
   if (preload_is_vomm_algorithm()) {
-      if (!vomm_init()) {
+      if (!vomm_is_initialized() && !vomm_init()) {
           g_warning("Failed to initialize VOMM algorithm");
+      } else if (vomm_has_model()) {
+          g_debug("Using persisted VOMM model");
       } else {
-          /* VOMM starts empty; hydrate it from the loaded legacy state */
+          /* No persisted VOMM model was loaded; seed it from legacy Markov state. */
           vomm_hydrate_from_state();
       }
   }

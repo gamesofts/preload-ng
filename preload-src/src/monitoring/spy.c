@@ -148,12 +148,18 @@ running_exe_inc_time (gpointer G_GNUC_UNUSED key, gpointer value, gpointer user_
 }
 
 static void
+markov_state_changed_callback (gpointer data, gpointer G_GNUC_UNUSED user_data)
+{
+  preload_markov_state_changed ((preload_markov_t *)data);
+}
+
+static void
 exe_changed_callback (gpointer data, gpointer G_GNUC_UNUSED user_data)
 {
   preload_exe_t *exe = (preload_exe_t *)data;
 
   exe->change_timestamp = state->time;
-  g_ptr_array_foreach (exe->markovs, (GFunc)preload_markov_state_changed, NULL);
+  g_ptr_array_foreach (exe->markovs, markov_state_changed_callback, NULL);
 }
 
 void

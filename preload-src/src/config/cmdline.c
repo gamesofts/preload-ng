@@ -25,7 +25,9 @@
 #include "preload.h"
 #include "context.h"
 
+#include <errno.h>
 #include <getopt.h>
+#include <limits.h>
 
 #define DEFAULT_LOGLEVEL_STRING		G_STRINGIFY(DEFAULT_LOGLEVEL)
 #define DEFAULT_NICELEVEL_STRING	G_STRINGIFY(DEFAULT_NICELEVEL)
@@ -74,6 +76,25 @@ static const char *opts_default[] = {
 static void version_func (void) G_GNUC_NORETURN;
 static void help_func (gboolean err, gboolean help2man) G_GNUC_NORETURN;
 
+static int
+parse_int_option (const char *name, const char *value)
+{
+  /* strtol alone accepts partial input like "9debug"; command-line options
+   * should fail fast when the whole argument is not a valid int. */
+  char *end = NULL;
+  long parsed;
+
+  errno = 0;
+  parsed = strtol (value, &end, 10);
+  if (errno || !end || *end || parsed < INT_MIN || parsed > INT_MAX)
+    {
+      fprintf (stderr, "%s: invalid integer for --%s: %s\n", PACKAGE, name, value);
+      exit (EXIT_FAILURE);
+    }
+
+  return (int)parsed;
+}
+
 void
 preload_cmdline_parse (preload_ctx_t *ctx, int *argc, char ***argv)
 {
@@ -103,10 +124,10 @@ preload_cmdline_parse (preload_ctx_t *ctx, int *argc, char ***argv)
 	  ctx->foreground = TRUE;
 	  break;
 	case 'n':
-	  ctx->nicelevel = strtol (optarg, NULL, 10);
+	  ctx->nicelevel = parse_int_option ("nice", optarg);
 	  break;
 	case 'V':
-	  preload_log_level = strtol (optarg, NULL, 10);
+	  preload_log_level = parse_int_option ("verbose", optarg);
 	  break;
 	case 'd':
 	  g_free(ctx->logfile);
@@ -177,4 +198,3 @@ help_func (gboolean err, gboolean help2man)
 
   exit (err ? EXIT_FAILURE : EXIT_SUCCESS);
 }
-

@@ -63,8 +63,10 @@ set_block(preload_map_t *file, gboolean use_inode)
     }
 #endif
 
-  /* fall back to inode number */
-  block = buf.st_ino;
+  /* Keep real block ordering when FIBMAP succeeds; inode is only the configured
+   * strategy or the fallback when block lookup is unavailable. */
+  if (use_inode || block == 0)
+    block = buf.st_ino;
 
   file->block = block;
 

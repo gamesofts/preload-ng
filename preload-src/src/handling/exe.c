@@ -32,7 +32,7 @@
 gboolean
 exe_is_running(preload_exe_t *exe)
 {
-  if (!state)
+  if (!exe)
     return FALSE;
   return exe->running_timestamp >= state->last_running_timestamp;
 }
@@ -157,7 +157,6 @@ shift_preload_markov_new (gpointer G_GNUC_UNUSED key, preload_exe_t *a, preload_
 void
 preload_state_register_exe (preload_exe_t *exe, gboolean create_markovs)
 {
-  g_return_if_fail (state);
   g_return_if_fail (state->exes);
 
   g_return_if_fail (exe && exe->path);
@@ -174,7 +173,7 @@ preload_state_register_exe (preload_exe_t *exe, gboolean create_markovs)
 void
 preload_state_unregister_exe (preload_exe_t *exe)
 {
-  g_return_if_fail (state && state->exes);
+  g_return_if_fail (state->exes);
   g_return_if_fail (exe && exe->path);
   g_return_if_fail (g_hash_table_lookup (state->exes, exe->path));
 

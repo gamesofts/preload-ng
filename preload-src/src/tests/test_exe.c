@@ -48,6 +48,13 @@
     } \
 } while(0)
 
+#define ASSERT_PTR_EQ(a, b) do { \
+    if ((a) != (b)) { \
+        fprintf(stderr, "  FAIL: %s:%d: %s != %s (%p != %p)\n", __FILE__, __LINE__, #a, #b, (void *)(a), (void *)(b)); \
+        return TEST_FAIL; \
+    } \
+} while(0)
+
 #define ASSERT_STR_EQ(a, b) do { \
     if (strcmp((a), (b)) != 0) { \
         fprintf(stderr, "  FAIL: %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, (a), (b)); \
@@ -175,7 +182,7 @@ static int test_exemap_new(void)
     preload_exemap_t *exemap = preload_exemap_new(map);
     
     ASSERT_NOT_NULL(exemap);
-    ASSERT_EQ(exemap->map, map);
+    ASSERT_PTR_EQ(exemap->map, map);
     ASSERT_TRUE(exemap->prob == 1.0);
     
     preload_exemap_free(exemap, NULL);
@@ -233,7 +240,7 @@ static int test_exe_register_unregister(void)
     ASSERT_TRUE(exe->seq > 0);
     
     preload_exe_t *found = g_hash_table_lookup(state->exes, "/usr/bin/test");
-    ASSERT_EQ(found, exe);
+    ASSERT_PTR_EQ(found, exe);
     
     preload_state_unregister_exe(exe);
     

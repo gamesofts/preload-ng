@@ -31,6 +31,16 @@
 preload_conf_t conf[1];
 
 static void
+free_conf (preload_conf_t *conf)
+{
+  /* Keep partial-load failure paths and normal reloads using the same ownership
+   * rules for dynamically allocated configuration fields. */
+  g_strfreev (conf->system.mapprefix);
+  g_strfreev (conf->system.exeprefix);
+  g_free (conf->system.prediction_algorithm);
+}
+
+static void
 set_default_conf (preload_conf_t *conf)
 {
 #define true TRUE
@@ -49,7 +59,7 @@ set_default_conf (preload_conf_t *conf)
 void
 preload_conf_load (const char *conffile, gboolean fail)
 {
-  GKeyFile *f;
+  GKeyFile *f = NULL;
   GError *e = NULL;
   preload_conf_t newconf;
   memset(&newconf, 0, sizeof(newconf));
@@ -65,7 +75,7 @@ preload_conf_load (const char *conffile, gboolean fail)
       f = g_key_file_new ();
       if (!g_key_file_load_from_file (f, conffile, G_KEY_FILE_NONE, &e)) {
 	g_log (G_LOG_DOMAIN, flags, "failed loading conf from %s: %s", conffile, e->message);
-	return;
+	goto error;
       }
 
 #define get_integer(grp, key, unit) (unit * g_key_file_get_integer (f, grp, key, &e))
@@ -87,7 +97,8 @@ preload_conf_load (const char *conffile, gboolean fail)
 	  g_log (G_LOG_DOMAIN, flags, "failed loading conf key %s.%s: %s", \
 		 G_STRINGIFY(grp), G_STRINGIFY(key), e->message); \
 	  g_error_free (e); \
-	  return; \
+	  e = NULL; \
+	  goto error; \
 	} else { \
 	  g_error_free (e); \
 	  e = NULL; \
@@ -96,15 +107,22 @@ preload_conf_load (const char *conffile, gboolean fail)
 #undef confkey
 
       g_key_file_free (f);
+      f = NULL;
       g_debug ("loading conf done");
     }
 
   /* free the old configuration */
-  g_strfreev (conf->system.mapprefix);
-  g_strfreev (conf->system.exeprefix);
-  g_free (conf->system.prediction_algorithm);
+  free_conf (conf);
 
   *conf = newconf;
+  return;
+
+error:
+  if (e)
+    g_error_free (e);
+  if (f)
+    g_key_file_free (f);
+  free_conf (&newconf);
 }
 
 void
@@ -151,17 +169,27 @@ gboolean
 preload_is_vomm_algorithm (void)
 {
   const char *algo = conf->system.prediction_algorithm;
+  char *normalized;
+  gsize len;
+  gboolean is_vomm;
   
   if (!algo)
     return FALSE;
   
-  /* Handle both "VOMM" (exact) and quoted values like "\"VOMM\"" from config file */
-  if (g_str_equal(algo, "VOMM"))
-    return TRUE;
-  
-  /* Check if VOMM appears in the value (handles quoted strings from GKeyFile) */
-  if (g_strstr_len(algo, -1, "VOMM") != NULL)
-    return TRUE;
-  
-  return FALSE;
+  /* Accept clean values and quoted config values, but avoid substring matches
+   * such as "NotVOMM" accidentally enabling the experimental algorithm. */
+  normalized = g_strdup (algo);
+  g_strstrip (normalized);
+
+  len = strlen (normalized);
+  if (len >= 2 &&
+      ((normalized[0] == '"' && normalized[len - 1] == '"') ||
+       (normalized[0] == '\'' && normalized[len - 1] == '\''))) {
+    normalized[len - 1] = '\0';
+    memmove (normalized, normalized + 1, len - 1);
+  }
+
+  is_vomm = g_ascii_strcasecmp (normalized, "VOMM") == 0;
+  g_free (normalized);
+  return is_vomm;
 }

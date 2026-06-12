@@ -22,6 +22,11 @@ typedef struct _vomm_system_t vomm_system_t;
 /* Core Functions */
 gboolean vomm_init(void);
 void vomm_cleanup(void);
+gboolean vomm_is_initialized(void);
+/* Returns TRUE when the tree contains usable unigram or transition evidence. */
+gboolean vomm_has_model(void);
+/* Drops borrowed executable pointers before the owning state object is freed. */
+void vomm_forget_exe(preload_exe_t *exe);
 
 /* 
  * Updates the VOMM model with a new execution event.

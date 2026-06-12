@@ -28,7 +28,6 @@
 #include "state.h"
 
 #include <dirent.h>
-#include <ctype.h>
 
 /* now here is the nasty stuff:  ideally we want to ignore/get-rid-of
  * deleted binaries and maps, BUT, preLINK, renames and later deletes
@@ -159,13 +158,22 @@ proc_get_maps (pid_t pid, GHashTable *maps, GPtrArray **exemaps)
 }
 
 static gboolean
-all_digits (const char *s)
+parse_pid (const char *s, pid_t *pid)
 {
-  for (; *s; ++s)
-  {
-      if (!isdigit (*s))
-	  return FALSE;
-  }
+  /* /proc contains non-PID entries too; parse strictly so malformed names do
+   * not silently become pid 0 through atoi(). */
+  char *end = NULL;
+  long value;
+
+  if (!s || !*s)
+    return FALSE;
+
+  errno = 0;
+  value = strtol (s, &end, 10);
+  if (errno || !end || *end || value <= 0 || value > G_MAXINT)
+    return FALSE;
+
+  *pid = (pid_t)value;
   return TRUE;
 }
 
@@ -182,14 +190,16 @@ proc_foreach (GHFunc func, gpointer user_data)
 
   while ((entry = readdir (proc)))
   {
-      if (entry->d_name && all_digits (entry->d_name))
+      if (entry->d_name)
       {
 	  pid_t pid;
 	  char name[32] = {0};
 	  char exe_buffer[FILELEN] = {0};
 	  int len;
 
-	  pid = atoi (entry->d_name);
+	  if (!parse_pid (entry->d_name, &pid))
+	    continue;
+
 	  if (pid == selfpid)
 	    continue;
 

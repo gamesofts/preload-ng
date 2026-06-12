@@ -10,6 +10,7 @@
 #include "log.h"
 #include "state.h"
 #include "exe.h"
+#include "vomm.h"
 
 #include <sys/stat.h>
 
@@ -143,6 +144,8 @@ remove_invalid_exe(preload_exe_t *exe, cleanup_context_t *ctx)
   }
 
   g_message("Removing deleted executable from model: %s", exe->path);
+  /* VOMM nodes borrow exe pointers, so clear them before freeing the exe. */
+  vomm_forget_exe(exe);
   preload_state_unregister_exe(exe);
   ctx->removed_count++;
 }

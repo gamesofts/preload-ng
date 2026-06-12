@@ -27,7 +27,6 @@
 #include "state.h"
 #include "map.h"
 #include "exe.h"
-#include "exe.h"
 #include "markov.h"
 #include "vomm.h"
 #include "log.h"
@@ -39,7 +38,6 @@
 #define TAG_MAP         "MAP"
 #define TAG_BADEXE      "BADEXE"
 #define TAG_EXE         "EXE"
-#define TAG_EXEMAP      "EXEMAP"
 #define TAG_EXEMAP      "EXEMAP"
 #define TAG_MARKOV      "MARKOV"
 #define TAG_VOMM_NODE   "VOMMNODE"
@@ -112,28 +110,10 @@ err:
 
 
 static void
-read_badexe (read_context_t *rc)
+read_badexe (read_context_t *rc G_GNUC_UNUSED)
 {
-  int size;
-  int expansion;
-  char *path;
-
-  /* we do not read-in badexes.  let's clean them up on every start, give them
-   * another chance! */
-  return;
-
-  if (3 > sscanf (rc->line,
-		  "%d %d %"FILELENSTR"s",
-		  &size, &expansion, rc->filebuf)) {
-    rc->errmsg = READ_SYNTAX_ERROR;
-    return;
-  }
-
-  path = g_filename_from_uri (rc->filebuf, NULL, &(rc->err));
-  if (!path)
-    return;
-
-  g_hash_table_insert (state->bad_exes, path, GINT_TO_POINTER (size));
+  /* Bad executables are probationary. Drop them on startup so applications can
+   * be reconsidered after package upgrades or filesystem changes. */
 }
 
 
@@ -287,7 +267,8 @@ read_vomm_node (read_context_t *rc)
 
   preload_exe_t *exe = g_hash_table_lookup (rc->exes, (gpointer)exe_seq);
   if (!exe) {
-       /* Just warn and skip, don't abort loading */
+       /* Keep loading the rest of the state file; one stale VOMM edge should
+        * not discard otherwise valid executable and Markov history. */
        g_warning("VOMM node references unknown exe seq %" G_GINT64_FORMAT ", skipping.", exe_seq);
        return;
   }
@@ -378,8 +359,6 @@ read_state (GIOChannel *f)
     else if (!strcmp (tag, TAG_BADEXE))	read_badexe (&rc);
     else if (!strcmp (tag, TAG_EXE))	read_exe (&rc);
     else if (!strcmp (tag, TAG_EXEMAP))	read_exemap (&rc);
-    else if (!strcmp (tag, TAG_EXE))	read_exe (&rc);
-    else if (!strcmp (tag, TAG_EXEMAP))	read_exemap (&rc);
     else if (!strcmp (tag, TAG_MARKOV))	read_markov (&rc);
     else if (!strcmp (tag, TAG_VOMM_NODE)) read_vomm_node (&rc);
     else if (linebuf->str[0] && linebuf->str[0] != '#') {
@@ -403,11 +382,11 @@ read_state (GIOChannel *f)
 
   if (!errmsg) {
     preload_markov_foreach ((GFunc)set_markov_state_callback, NULL);
-    vomm_import_done();
   }
 
-  return errmsg;
-
+  /* Always end an import session, even on malformed state files, so the next
+   * load cannot reuse stale node-id mappings. */
+  vomm_import_done();
   return errmsg;
 }
 

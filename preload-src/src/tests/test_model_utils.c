@@ -59,6 +59,22 @@ static void test_cleanup_state(void)
     memset(state, 0, sizeof(*state));
 }
 
+static char *make_missing_path(const char *leaf)
+{
+    /* Build a path inside a removed temp directory instead of assuming
+     * /nonexistent behaves the same on every host. */
+    char template[] = "/tmp/preload_missing_XXXXXX";
+    char *dir = mkdtemp(template);
+
+    if (!dir) {
+        return NULL;
+    }
+
+    char *path = g_strdup_printf("%s/%s", dir, leaf);
+    rmdir(dir);
+    return path;
+}
+
 
 static int test_validate_exe_exists(void)
 {
@@ -73,7 +89,11 @@ static int test_validate_exe_exists(void)
 
 static int test_validate_exe_missing(void)
 {
-    int result = preload_validate_exe("/nonexistent/path/to/exe", 0, 0);
+    char *missing = make_missing_path("exe");
+    ASSERT_TRUE(missing != NULL);
+
+    int result = preload_validate_exe(missing, 0, 0);
+    g_free(missing);
     ASSERT_EQ(result, -1);
     
     return TEST_PASS;
@@ -110,9 +130,9 @@ static int test_validate_exe_empty(void)
 
 static int test_validate_map_exists(void)
 {
-    /* Use dynamically detected shell path */
-    const char *shell = get_system_shell_path();
-    int result = preload_validate_map(shell);
+    /* Use dynamically detected library path */
+    const char *lib = get_system_lib_path();
+    int result = preload_validate_map(lib);
     ASSERT_EQ(result, 1);
     
     return TEST_PASS;
@@ -121,7 +141,11 @@ static int test_validate_map_exists(void)
 
 static int test_validate_map_missing(void)
 {
-    int result = preload_validate_map("/nonexistent/path/to/lib.so");
+    char *missing = make_missing_path("lib.so");
+    ASSERT_TRUE(missing != NULL);
+
+    int result = preload_validate_map(missing);
+    g_free(missing);
     ASSERT_EQ(result, 0);
     
     return TEST_PASS;

@@ -10,6 +10,8 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
+# Resolve once so build and optional install paths are independent of cwd.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 print_header() {
     echo -e "${BLUE}==========================================${NC}"
@@ -66,11 +68,8 @@ check_dependencies() {
 }
 
 find_source_dir() {
-    local script_dir
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-    if [ -d "$script_dir/../preload-src" ]; then
-        echo "$script_dir/../preload-src"
+    if [ -d "$SCRIPT_DIR/../preload-src" ]; then
+        echo "$SCRIPT_DIR/../preload-src"
     elif [ -d "./preload-src" ]; then
         echo "./preload-src"
     elif [ -d "../preload-src" ]; then
@@ -109,7 +108,7 @@ install_preload() {
         echo ""
         print_info "Installing preload (requires root permissions)..."
         # Use install.sh script since Makefile doesn't have install target
-        sudo "$script_dir/scripts/install.sh" install
+        sudo "$SCRIPT_DIR/install.sh" install
         print_success "Preload installed"
 
         echo ""
@@ -127,7 +126,7 @@ install_preload() {
     *)
         echo ""
         print_info "Installation skipped"
-        echo "To install manually, run: sudo make install"
+        echo "To install manually, run: sudo bash \"$SCRIPT_DIR/install.sh\" install"
         ;;
     esac
 }
