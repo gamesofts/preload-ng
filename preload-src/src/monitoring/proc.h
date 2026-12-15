@@ -54,4 +54,10 @@ gboolean proc_accept_file (const char *file, char * const *prefix);
 /* sanitize a /proc path (handles prelink, rejects deleted/non-absolute) */
 gboolean proc_sanitize_file (char *file);
 
+/* TRUE if path is a universal base runtime/locale library excluded from exe minsize admission */
+gboolean proc_is_universal_base_map (const char *path);
+
+/* TRUE if path is a volatile log/shm/wal/media/personal-document file to exclude from mapping */
+gboolean proc_is_excluded_asset (const char *path);
+
 #endif

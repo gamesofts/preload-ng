@@ -98,14 +98,24 @@ test_mincore_and_zero_redundant_readahead (void)
   ASSERT_TRUE (preload_measure_residency (tmpfile, 0, file_size, &res_after, &tot_after));
   ASSERT_TRUE (res_after == tot_after);
 
-  /* Second readahead MUST skip completely (ZERO redundant disk I/O!) */
+  /* Second readahead MUST skip completely (ZERO redundant disk I/O AND ZERO mincore syscalls within cooldown!) */
   preload_readahead_stats_t stats2;
   int processed = preload_readahead_budget (files, 1, 16UL * 1024UL * 1024UL, &stats2);
   ASSERT_TRUE (processed == 0);
   ASSERT_TRUE (stats2.files_processed == 0);
   ASSERT_TRUE (stats2.prefetched_bytes == 0);
   ASSERT_TRUE (stats2.files_skipped_resident == 1);
+  ASSERT_TRUE (stats2.files_probed_mincore == 0);
   ASSERT_TRUE (stats2.already_resident_bytes == file_size);
+
+  /* Once cooldown expires, readahead re-probes residency via mincore() and still skips resident pages */
+  m->last_checked = 1;
+  preload_readahead_stats_t stats3;
+  processed = preload_readahead_budget (files, 1, 16UL * 1024UL * 1024UL, &stats3);
+  ASSERT_TRUE (processed == 0);
+  ASSERT_TRUE (stats3.files_skipped_resident == 1);
+  ASSERT_TRUE (stats3.files_probed_mincore == 1);
+  ASSERT_TRUE (stats3.already_resident_bytes == file_size);
 
   preload_map_free (m);
   unlink (tmpfile);

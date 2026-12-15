@@ -18,6 +18,7 @@ typedef struct _preload_readahead_stats_t
 {
   int files_processed;              /* number of cold file ranges actually issued to disk */
   int files_skipped_resident;       /* number of ranges skipped because already in page cache */
+  int files_probed_mincore;         /* number of ranges actually probed via mincore() this cycle */
   uint64_t prefetched_bytes;        /* cold bytes issued via readahead/fadvise */
   uint64_t already_resident_bytes;  /* bytes confirmed already resident in page cache */
   gboolean yielded_to_disk;         /* TRUE if stopped early due to foreground disk activity */

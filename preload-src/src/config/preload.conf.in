@@ -20,9 +20,10 @@ usecorrelation = default_usecorrelation
 
 # minsize:
 #
-# Minimum total mapped bytes for an executable to be tracked.
-# Lowered to 512KB since Adaptive mode uses sparse O(N) structures rather
-# than O(N^2) pairwise chains.
+# Minimum application-specific mapped bytes (excluding universal base runtime
+# libraries such as libc, ld-linux, and locale-archive) for an executable to be
+# tracked. 2MB admits real desktop/dev apps while filtering out tiny CLI probes
+# (cat, sed, iostat, pgrep, top, ping, etc.) that would otherwise pollute the model.
 #
 # unit: unit_minsize
 # default: default_minsize

@@ -12,6 +12,7 @@
 #include "time_utils.h"
 #include "log.h"
 #include "conf.h"
+#include "state.h"
 
 #include <sys/ioctl.h>
 #include <linux/fs.h>
@@ -35,7 +36,12 @@
 /* Merge small intra-file gaps <= 64 KB on rotational HDDs to save head seeks */
 #define HDD_MERGE_GAP_BYTES   (64UL * 1024UL)
 /* Skip prefetch if >= 95% of pages are already resident in Linux page cache */
-#define RESIDENT_SKIP_RATIO   0.95
+#define RESIDENT_SKIP_RATIO           0.95
+/* Cooldown before re-probing already-resident maps via mincore() (saves ~95% CPU/syscalls) */
+#define RESIDENT_RECHECK_BASE_SEC     120
+#define RESIDENT_RECHECK_PRESSURE_SEC 30
+#define RESIDENT_RECHECK_BUCKETS      12
+#define RESIDENT_RECHECK_BUCKET_STEP  10
 
 /* Open file read-only without updating atime; falls back cleanly if non-root gets EPERM. */
 static int
@@ -374,8 +380,19 @@ preload_readahead_budget (preload_map_t **files,
   int64_t now_boot = preload_get_boottime ();
   if (now_boot < 0) now_boot = 0;
 
+  /* Determine mincore() recheck cooldown based on current memory pressure.
+   * When spare RAM is abundant and PSI is calm, Linux won't evict warm pages
+   * every 10 seconds, so we stagger re-probes across 120-230s to cut syscalls by >90%. */
+  int64_t base_recheck_sec = RESIDENT_RECHECK_BASE_SEC;
+  if (state->memstat.total > 0 &&
+      (state->memstat.mem_psi_some10 >= 1.0 ||
+       (state->memstat.available > 0 && state->memstat.available < state->memstat.total / 4))) {
+    base_recheck_sec = RESIDENT_RECHECK_PRESSURE_SEC;
+  }
+
   /* Step 1: Inspect page-cache residency via mincore() (ZERO disk I/O!).
-   * Skip files already resident in RAM and collect only cold files up to io_budget_bytes. */
+   * Reuse recent residency results for warm maps within their cooldown window
+   * and collect only cold files up to io_budget_bytes. */
   cold_extent_t *cold = g_new0 (cold_extent_t, (size_t)file_count);
   int cold_count = 0;
   size_t planned_cold_bytes = 0;
@@ -388,8 +405,40 @@ preload_readahead_budget (preload_map_t **files,
     if (!m || !m->path || m->length == 0)
       continue;
 
+    int64_t stagger = (m->seq > 0)
+                        ? (int64_t)(((uint64_t)m->seq % RESIDENT_RECHECK_BUCKETS) * RESIDENT_RECHECK_BUCKET_STEP)
+                        : 0;
+    int64_t recheck_sec = base_recheck_sec + stagger;
+
+    /* Fast path: recently confirmed resident in page cache -> zero syscalls */
+    if (m->last_checked > 0 &&
+        now_boot >= m->last_checked &&
+        (now_boot - m->last_checked) < recheck_sec &&
+        m->resident_ratio >= RESIDENT_SKIP_RATIO) {
+      stats.files_skipped_resident++;
+      stats.already_resident_bytes += (m->resident_ratio >= 0.999)
+                                        ? m->length
+                                        : (size_t)((double)m->length * m->resident_ratio);
+      continue;
+    }
+
+    /* Once per-cycle cold I/O budget is already filled, avoid burning syscalls
+     * probing extra unchecked maps that cannot be prefetched until the next cycle. */
+    if (io_budget_bytes > 0 && planned_cold_bytes >= io_budget_bytes) {
+      if (m->resident_ratio >= RESIDENT_SKIP_RATIO) {
+        stats.files_skipped_resident++;
+        stats.already_resident_bytes += (m->resident_ratio >= 0.999)
+                                          ? m->length
+                                          : (size_t)((double)m->length * m->resident_ratio);
+      }
+      continue;
+    }
+
+    stats.files_probed_mincore++;
     if (!preload_measure_residency (m->path, m->offset, m->length, &res_bytes, &tot_bytes)) {
-      /* File missing or unreadable; skip cleanly */
+      /* File missing or unreadable; mark checked so we don't retry every 10s */
+      m->last_checked = now_boot;
+      m->resident_ratio = 0.0;
       continue;
     }
 
@@ -399,11 +448,6 @@ preload_readahead_budget (preload_map_t **files,
     if (m->resident_ratio >= RESIDENT_SKIP_RATIO) {
       stats.files_skipped_resident++;
       stats.already_resident_bytes += res_bytes;
-      continue;
-    }
-
-    /* Respect per-cycle cold I/O budget so HDD never stutters */
-    if (io_budget_bytes > 0 && planned_cold_bytes >= io_budget_bytes) {
       continue;
     }
 
@@ -520,6 +564,7 @@ preload_readahead_budget (preload_map_t **files,
         for (int j = merge_start_idx; j < i; j++) {
           if (cold[j].map) {
             cold[j].map->last_prefetched = now_boot;
+            cold[j].map->last_checked = now_boot;
             cold[j].map->resident_ratio = 1.0;
           }
         }
@@ -548,6 +593,7 @@ preload_readahead_budget (preload_map_t **files,
       for (int j = merge_start_idx; j < cold_count; j++) {
         if (cold[j].map) {
           cold[j].map->last_prefetched = now_boot;
+          cold[j].map->last_checked = now_boot;
           cold[j].map->resident_ratio = 1.0;
         }
       }

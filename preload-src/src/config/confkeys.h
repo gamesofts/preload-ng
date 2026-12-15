@@ -1,6 +1,6 @@
 confkey(model,	integer,	cycle,		     10,	seconds)
 confkey(model,	boolean,	usecorrelation,	   true,	-)
-confkey(model,	integer,	minsize,	 524288,	bytes)
+confkey(model,	integer,	minsize,	2097152,	bytes)
 confkey(model,	integer,	memtotal,	    -15,	signed_integer_percent)
 confkey(model,	integer,	memfree,	     80,	signed_integer_percent)
 confkey(model,	integer,	memcached,	      0,	signed_integer_percent)

@@ -68,15 +68,63 @@ proc_accept_file (const char *file, char * const *prefix)
   return TRUE;
 }
 
-/* Reject transient, streaming media, or volatile database files from fd scanning */
-static gboolean
-is_excluded_open_asset (const char *path)
+/* Universal base C-runtime / locale / system plumbing libraries mapped by almost every
+ * tiny CLI process (e.g. cat, sed, iostat, pgrep, ping). Excluded from the `minsize`
+ * admission check so short-lived CLI utilities don't pollute the prediction model on the
+ * back of glibc + locale-archive (~10MB). Still tracked normally for admitted real apps. */
+gboolean
+proc_is_universal_base_map (const char *path)
+{
+  static const char *const base_pats[] = {
+    "/libc-", "/libc.so", "/ld-2.", "/ld-linux",
+    "locale-archive", "/usr/lib/locale/", "/gconv",
+    "/libm-", "/libm.so", "/libpthread", "/libdl-", "/libdl.so",
+    "/librt-", "/librt.so", "/libgcc_s", "/libresolv",
+    "/libnsl", "/libnss_", "/libselinux", "/libpcre",
+    "/libtinfo", "/libncurses", "/libcap.", "/libidn",
+    "/libunistring", "/libacl", "/libattr", "/libaudit",
+    "/libpam", "/libprocps", "/libsystemd", "/liblzma",
+    "/liblz4", "/libgcrypt", "/libgpg-error", "/libz.",
+    "/libblkid", "/libmount", "/libuuid", "/libsmartcols", "/libudev",
+    NULL
+  };
+
+  if (!path)
+    return TRUE;
+
+  for (int i = 0; base_pats[i] != NULL; i++) {
+    if (strstr (path, base_pats[i]) != NULL)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+/* Reject transient, streaming media, volatile DB/log files, and personal user documents
+ * from both mmap and open-fd tracking (protects privacy and prevents cache noise). */
+gboolean
+proc_is_excluded_asset (const char *path)
 {
   static const char *const bad_exts[] = {
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv",
     ".mp3", ".flac", ".ogg", ".wav", ".iso", ".img", ".vdi", ".qcow2",
-    ".log", ".tmp", ".temp", ".lock", ".pid", ".swp",
+    ".log", ".klog", ".tmp", ".temp", ".lock", ".pid", ".swp",
     ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+    ".db-wal", ".db-shm", ".db-journal",
+    NULL
+  };
+  static const char *const home_doc_exts[] = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".odt", ".ods", ".odp", ".epub", ".zip", ".tar", ".gz", ".7z", ".rar",
+    NULL
+  };
+  static const char *const bad_substrs[] = {
+    "/.cache/Trash/", "/Trash/", "/gvfs-metadata/",
+    NULL
+  };
+  static const char *const home_private_dirs[] = {
+    "/Downloads/", "/Documents/", "/Desktop/", "/Pictures/", "/Videos/", "/Music/",
+    "/下载/", "/文档/", "/桌面/", "/图片/", "/视频/", "/音乐/",
     NULL
   };
   size_t len;
@@ -84,14 +132,28 @@ is_excluded_open_asset (const char *path)
   if (!path)
     return TRUE;
 
-  if (strstr (path, "/.cache/Trash/") || strstr (path, "/Trash/"))
-    return TRUE;
+  for (int i = 0; bad_substrs[i] != NULL; i++) {
+    if (strstr (path, bad_substrs[i]) != NULL)
+      return TRUE;
+  }
 
   len = strlen (path);
   for (int i = 0; bad_exts[i] != NULL; i++) {
     size_t elen = strlen (bad_exts[i]);
     if (len > elen && g_ascii_strcasecmp (path + len - elen, bad_exts[i]) == 0)
       return TRUE;
+  }
+
+  if (strncmp (path, "/home/", 6) == 0) {
+    for (int i = 0; home_private_dirs[i] != NULL; i++) {
+      if (strstr (path, home_private_dirs[i]) != NULL)
+        return TRUE;
+    }
+    for (int i = 0; home_doc_exts[i] != NULL; i++) {
+      size_t elen = strlen (home_doc_exts[i]);
+      if (len > elen && g_ascii_strcasecmp (path + len - elen, home_doc_exts[i]) == 0)
+        return TRUE;
+    }
   }
 
   return FALSE;
@@ -151,6 +213,8 @@ proc_get_maps (pid_t pid, GHashTable *maps, GPtrArray **exemaps)
   if (!in)
     return 0;
 
+  gboolean admission_only = (maps == NULL && exemaps == NULL);
+
   while (fgets (buffer, sizeof (buffer) - 1, in)) {
     char file[FILELEN] = {0};
     char perms[16] = {0};
@@ -173,7 +237,9 @@ proc_get_maps (pid_t pid, GHashTable *maps, GPtrArray **exemaps)
     if (perms[0] != 'r')
       continue;
 
-    if (!proc_sanitize_file (fpath) || !proc_accept_file (fpath, conf->system.mapprefix))
+    if (!proc_sanitize_file (fpath) ||
+        !proc_accept_file (fpath, conf->system.mapprefix) ||
+        proc_is_excluded_asset (fpath))
       continue;
 
     if (end <= start)
@@ -182,11 +248,15 @@ proc_get_maps (pid_t pid, GHashTable *maps, GPtrArray **exemaps)
     if (length == 0 || length > MAX_SINGLE_MAP_BYTES)
       continue;
 
-    size += length;
-
-    if (maps || exemaps) {
-      register_map_entry (fpath, (size_t)offset, length, FALSE, maps, exemaps);
+    if (admission_only) {
+      /* Exclude universal libc/locale/plumbing maps when checking exe eligibility */
+      if (!proc_is_universal_base_map (fpath))
+        size += length;
+      continue;
     }
+
+    size += length;
+    register_map_entry (fpath, (size_t)offset, length, FALSE, maps, exemaps);
   }
 
   fclose (in);
@@ -270,7 +340,7 @@ proc_get_open_files (pid_t pid, GHashTable *maps, GPtrArray *exemaps, size_t max
 
     if (!proc_sanitize_file (target) ||
         !proc_accept_file (target, conf->system.mapprefix) ||
-        is_excluded_open_asset (target) ||
+        proc_is_excluded_asset (target) ||
         g_hash_table_contains (seen_paths, target))
       continue;
 

@@ -336,18 +336,20 @@ preload_prophet_readahead (GPtrArray *maps_arr)
     preload_readahead_budget ((preload_map_t **)maps_arr->pdata, selected, io_budget_bytes, &ra_stats);
 
     state->metrics.session_prefetched_bytes += ra_stats.prefetched_bytes;
-    state->metrics.session_skipped_resident_bytes += ra_stats.already_resident_bytes;
+    state->metrics.session_skipped_resident_bytes += (ra_stats.files_probed_mincore > 0)
+                                                       ? ra_stats.already_resident_bytes : 0;
     state->metrics.current_resident_cache_bytes = ra_stats.already_resident_bytes + ra_stats.prefetched_bytes;
     if (ra_stats.yielded_to_disk)
       state->metrics.session_yielded_cycles++;
 
     mark_selected_exes_prefetched (selected_set);
 
-    g_debug ("[Prophet] Readahead: %d cold extents (%.1f MB read), %d already resident (%.1f MB skipped)%s",
+    g_debug ("[Prophet] Readahead: %d cold extents (%.1f MB read), %d resident (%.1f MB warm, %d probed)%s",
              ra_stats.files_processed,
              (double)ra_stats.prefetched_bytes / (1024.0 * 1024.0),
              ra_stats.files_skipped_resident,
              (double)ra_stats.already_resident_bytes / (1024.0 * 1024.0),
+             ra_stats.files_probed_mincore,
              ra_stats.yielded_to_disk ? " [YIELDED to foreground disk I/O]" : "");
   }
 

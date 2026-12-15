@@ -227,16 +227,16 @@ preload_state_print_stats (FILE *out)
            autosave_statefile
              ? (preload_proc_events_active () ? "netlink=active" : "netlink=polling")
              : "state snapshot");
-  fprintf (out, "Tracked exes / maps:     %u exes, %u maps (%u running)\n",
+  fprintf (out, "Tracked exes / maps:     %u exes, %u maps (%u running%s)\n",
            state->exes ? g_hash_table_size (state->exes) : 0,
            state->maps ? g_hash_table_size (state->maps) : 0,
-           g_slist_length (state->running_exes));
+           g_slist_length (state->running_exes),
+           (!autosave_statefile && geteuid () != 0) ? " visible to user" : "");
   fprintf (out, "Spare-RAM cache target:  %" G_GINT64_FORMAT " MB (MemAvail=%" G_GINT64_FORMAT " MB / Total=%" G_GINT64_FORMAT " MB)\n",
            (gint64)(budget_kb / 1024), (gint64)(state->memstat.available / 1024), (gint64)(state->memstat.total / 1024));
-  fprintf (out, "Warm resident footprint: %.1f MB (session read=%.1f MB, skipped-resident=%.1f MB, disk-yields=%" G_GUINT64_FORMAT ")\n",
+  fprintf (out, "Warm resident footprint: %.1f MB (prefetched=%.1f MB, disk-yields=%" G_GUINT64_FORMAT ")\n",
            (double)m->current_resident_cache_bytes / (1024.0 * 1024.0),
            (double)m->session_prefetched_bytes / (1024.0 * 1024.0),
-           (double)m->session_skipped_resident_bytes / (1024.0 * 1024.0),
            m->session_yielded_cycles);
   fprintf (out, "Launch hit rate:         %.1f%% lifetime (%" G_GUINT64_FORMAT "/%" G_GUINT64_FORMAT "), %.1f%% rolling EMA\n",
            lifetime_launch_hit, m->predicted_hits, m->total_launches, m->ema_launch_hit_rate * 100.0);

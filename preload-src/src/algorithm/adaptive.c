@@ -28,6 +28,9 @@
 #define METRICS_EMA_ALPHA       0.05
 /* Minimum elapsed active seconds before running a global decay pass */
 #define DECAY_INTERVAL_SECONDS  3600
+/* Cap synchronous mincore() probes per app launch so large apps never stall main loop */
+#define MAX_LAUNCH_RESIDENCY_PROBES 48
+#define LARGE_MAP_PRIORITY_BYTES     (256UL * 1024UL)
 
 const char *
 adaptive_expert_name (int idx)
@@ -92,26 +95,63 @@ normalize_expert_weights (preload_metrics_t *m)
     m->expert_weights[k] /= sum;
 }
 
-/* Measure actual page-cache residency of an exe's maps at launch time via mincore(). */
+/* Measure actual page-cache residency of an exe's maps at launch time via mincore().
+ * Bounded to MAX_LAUNCH_RESIDENCY_PROBES maps (prioritizing large maps >= 256KB)
+ * so launching 1000-map apps never stalls the event loop or netlink reader. */
 static void
 measure_exe_launch_residency (preload_exe_t *exe, uint64_t *out_hit_bytes, uint64_t *out_total_bytes)
 {
   uint64_t hit = 0, total = 0;
+  guint len;
+  guint probed = 0;
 
-  if (!exe || !exe->exemaps) {
+  if (!exe || !exe->exemaps || exe->exemaps->len == 0) {
     *out_hit_bytes = 0;
     *out_total_bytes = 0;
     return;
   }
 
-  for (guint i = 0; i < exe->exemaps->len; i++) {
-    preload_exemap_t *em = g_ptr_array_index (exe->exemaps, i);
-    size_t res = 0, tot = 0;
-    if (!em || !em->map || !em->map->path)
-      continue;
-    if (preload_measure_residency (em->map->path, em->map->offset, em->map->length, &res, &tot)) {
-      hit += res;
-      total += tot;
+  len = exe->exemaps->len;
+
+  if (len <= MAX_LAUNCH_RESIDENCY_PROBES) {
+    for (guint i = 0; i < len; i++) {
+      preload_exemap_t *em = g_ptr_array_index (exe->exemaps, i);
+      size_t res = 0, tot = 0;
+      if (!em || !em->map || !em->map->path)
+        continue;
+      if (preload_measure_residency (em->map->path, em->map->offset, em->map->length, &res, &tot)) {
+        hit += res;
+        total += tot;
+      }
+    }
+  } else {
+    /* Pass 1: probe large maps (>= 256KB) which dominate real launch I/O */
+    guint large_cap = (MAX_LAUNCH_RESIDENCY_PROBES * 3) / 4;
+    guint stride = (len + MAX_LAUNCH_RESIDENCY_PROBES - 1) / MAX_LAUNCH_RESIDENCY_PROBES;
+
+    for (guint i = 0; i < len && probed < large_cap; i++) {
+      preload_exemap_t *em = g_ptr_array_index (exe->exemaps, i);
+      size_t res = 0, tot = 0;
+      if (!em || !em->map || !em->map->path || em->map->length < LARGE_MAP_PRIORITY_BYTES)
+        continue;
+      if (preload_measure_residency (em->map->path, em->map->offset, em->map->length, &res, &tot)) {
+        hit += res;
+        total += tot;
+        probed++;
+      }
+    }
+
+    /* Pass 2: strided sample across smaller maps for remaining probe budget */
+    for (guint i = 0; i < len && probed < MAX_LAUNCH_RESIDENCY_PROBES; i += stride) {
+      preload_exemap_t *em = g_ptr_array_index (exe->exemaps, i);
+      size_t res = 0, tot = 0;
+      if (!em || !em->map || !em->map->path || em->map->length >= LARGE_MAP_PRIORITY_BYTES)
+        continue;
+      if (preload_measure_residency (em->map->path, em->map->offset, em->map->length, &res, &tot)) {
+        hit += res;
+        total += tot;
+        probed++;
+      }
     }
   }
 
@@ -244,68 +284,83 @@ adaptive_on_exe_launch (preload_exe_t *exe, gboolean measure_mincore)
   exe->last_launch_time = state->time;
 }
 
-/* Expert 1: Sparse Co-occurrence working-set affinity (Noisy-OR over running apps) */
+/* Expert 1: Sparse Co-occurrence working-set affinity.
+ *
+ * Uses a specificity-weighted convex mixture over active running processes so the
+ * resulting idle-exe probabilities always form a calibrated sub-probability
+ * distribution (sum <= 1.0), matching VOMM, Burst, and Habit in scale.
+ * This prevents Noisy-OR saturation to 0.99 when 100+ background daemons are running,
+ * keeping Hedge log-loss fair across all 4 experts. */
 static void
 predict_expert_cooccur (void)
 {
-  GHashTable *not_needed;
+  GHashTable *weighted_probs;
   GHashTableIter iter;
   gpointer key, value;
+  double total_runner_weight = 0.0;
 
   if (!state->running_exes)
     return;
 
-  not_needed = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
+  weighted_probs = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
 
   for (GSList *l = state->running_exes; l != NULL; l = l->next) {
     preload_exe_t *running = (preload_exe_t *)l->data;
     double total_w = 0.0;
+    guint distinct_idle = 0;
 
     if (!running || !running->cooccurs || running->cooccurs->len == 0)
       continue;
 
     for (guint i = 0; i < running->cooccurs->len; i++) {
       preload_cooccur_t *edge = g_ptr_array_index (running->cooccurs, i);
-      if (edge && edge->target && !exe_is_running (edge->target) && edge->weight > 0.0)
+      if (edge && edge->target && !exe_is_running (edge->target) && edge->weight > 0.0) {
         total_w += edge->weight;
+        distinct_idle++;
+      }
     }
 
-    if (total_w <= 0.0)
+    if (total_w <= 0.0 || distinct_idle == 0)
       continue;
 
+    /* Focused partners (few distinct co-launched apps) get higher voice than
+     * always-on system daemons that accumulate noisy edges to dozens of apps. */
+    double runner_w = 1.0 / (1.0 + log1p ((double)distinct_idle));
     double denom = total_w + 1.0;
+    total_runner_weight += runner_w;
 
     for (guint i = 0; i < running->cooccurs->len; i++) {
       preload_cooccur_t *edge = g_ptr_array_index (running->cooccurs, i);
       double p_edge;
-      double *ln_acc;
+      double *acc;
 
       if (!edge || !edge->target || exe_is_running (edge->target) || edge->weight <= 0.0)
         continue;
 
       p_edge = edge->weight / denom;
-      if (p_edge > 0.90) p_edge = 0.90;
+      if (p_edge > 0.95) p_edge = 0.95;
 
-      ln_acc = g_hash_table_lookup (not_needed, edge->target);
-      if (!ln_acc) {
-        ln_acc = g_new0 (double, 1);
-        g_hash_table_insert (not_needed, edge->target, ln_acc);
+      acc = g_hash_table_lookup (weighted_probs, edge->target);
+      if (!acc) {
+        acc = g_new0 (double, 1);
+        g_hash_table_insert (weighted_probs, edge->target, acc);
       }
-      *ln_acc += log (1.0 - p_edge);
+      *acc += runner_w * p_edge;
     }
   }
 
-  g_hash_table_iter_init (&iter, not_needed);
-  while (g_hash_table_iter_next (&iter, &key, &value)) {
-    preload_exe_t *exe = (preload_exe_t *)key;
-    double ln_no = *(double *)value;
-    double p = 1.0 - exp (ln_no);
-    if (p > 0.99) p = 0.99;
-    if (p < 0.0)  p = 0.0;
-    exe->expert_probs[PRELOAD_EXPERT_COOCCUR] = p;
+  if (total_runner_weight > 0.0) {
+    g_hash_table_iter_init (&iter, weighted_probs);
+    while (g_hash_table_iter_next (&iter, &key, &value)) {
+      preload_exe_t *exe = (preload_exe_t *)key;
+      double p = (*(double *)value) / total_runner_weight;
+      if (p > 0.99) p = 0.99;
+      if (p < 0.0)  p = 0.0;
+      exe->expert_probs[PRELOAD_EXPERT_COOCCUR] = p;
+    }
   }
 
-  g_hash_table_destroy (not_needed);
+  g_hash_table_destroy (weighted_probs);
 }
 
 /*

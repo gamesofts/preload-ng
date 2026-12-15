@@ -20,6 +20,7 @@
 #include "vomm.h"
 #include "adaptive.h"
 #include "prophet.h"
+#include "proc.h"
 
 #define TEST_PASS 0
 #define TEST_FAIL 1
@@ -475,6 +476,82 @@ test_daily_reboot_continuity (void)
   return TEST_PASS;
 }
 
+/* Verify CoOccur stays a calibrated sub-probability distribution (sum <= 1.0)
+ * even with 80 always-on background daemons running, so it cannot cheat Hedge. */
+static int
+test_cooccur_calibrated_with_many_daemons (void)
+{
+  init_test_env ();
+
+  preload_exe_t *daemons[80];
+  preload_exe_t *apps[10];
+
+  for (int i = 0; i < 80; i++) {
+    char p[64];
+    g_snprintf (p, sizeof (p), "/usr/bin/bg_daemon_%02d", i);
+    daemons[i] = preload_exe_new (p, FALSE, NULL);
+    preload_state_register_exe (daemons[i], FALSE);
+    daemons[i]->running_timestamp = state->last_running_timestamp;
+    state->running_exes = g_slist_prepend (state->running_exes, daemons[i]);
+  }
+
+  for (int i = 0; i < 10; i++) {
+    char p[64];
+    g_snprintf (p, sizeof (p), "/usr/bin/desktop_app_%02d", i);
+    apps[i] = preload_exe_new (p, FALSE, NULL);
+    preload_state_register_exe (apps[i], FALSE);
+  }
+
+  /* Launch the 10 desktop apps in round-robin alongside all 80 background daemons */
+  for (int r = 0; r < 6; r++) {
+    for (int i = 0; i < 10; i++) {
+      adaptive_predict ();
+      adaptive_on_exe_launch (apps[i], FALSE);
+      state->time += 60;
+    }
+  }
+
+  adaptive_predict ();
+  double sum_cooccur = 0.0;
+  for (int i = 0; i < 10; i++) {
+    ASSERT_TRUE (apps[i]->expert_probs[PRELOAD_EXPERT_COOCCUR] < 0.25);
+    sum_cooccur += apps[i]->expert_probs[PRELOAD_EXPERT_COOCCUR];
+  }
+  ASSERT_TRUE (sum_cooccur <= 1.0 + 1e-6);
+  /* CoOccur must not crush VOMM on a deterministic round-robin sequence */
+  ASSERT_TRUE (state->metrics.expert_weights[PRELOAD_EXPERT_VOMM] >
+               state->metrics.expert_weights[PRELOAD_EXPERT_COOCCUR]);
+
+  cleanup_test_env ();
+  return TEST_PASS;
+}
+
+/* Verify universal base-library admission filter and volatile/privacy asset exclusions */
+static int
+test_proc_base_and_asset_filters (void)
+{
+  /* Base C-runtime/locale libs excluded from exe admission sizing */
+  ASSERT_TRUE (proc_is_universal_base_map ("/usr/lib/x86_64-linux-gnu/libc-2.31.so"));
+  ASSERT_TRUE (proc_is_universal_base_map ("/usr/lib/locale/locale-archive"));
+  ASSERT_TRUE (proc_is_universal_base_map ("/lib/x86_64-linux-gnu/ld-2.31.so"));
+  ASSERT_FALSE (proc_is_universal_base_map ("/opt/google/chrome/chrome"));
+  ASSERT_FALSE (proc_is_universal_base_map ("/usr/lib/x86_64-linux-gnu/libQt5Core.so.5.12.8"));
+
+  /* Volatile DB shm/wal, logs, gvfs-metadata, and personal home docs excluded */
+  ASSERT_TRUE (proc_is_excluded_asset ("/home/u/app/ahbox.db-shm"));
+  ASSERT_TRUE (proc_is_excluded_asset ("/home/u/app/im.sqlite-shm"));
+  ASSERT_TRUE (proc_is_excluded_asset ("/home/u/.local/share/Kingsoft/log/test.klog"));
+  ASSERT_TRUE (proc_is_excluded_asset ("/home/u/.local/share/gvfs-metadata/root-123.log"));
+  ASSERT_TRUE (proc_is_excluded_asset ("/home/u/\xe4\xb8\x8b\xe8\xbd\xbd/report.pdf"));
+  ASSERT_TRUE (proc_is_excluded_asset ("/home/u/Downloads/notes.docx"));
+
+  /* Legitimate user app libs, fonts, and caches remain allowed */
+  ASSERT_FALSE (proc_is_excluded_asset ("/home/u/.local/lib/ibus-rime/librime.so.1.17.0"));
+  ASSERT_FALSE (proc_is_excluded_asset ("/home/u/.cache/fontconfig/abc-le64.cache-11"));
+  ASSERT_FALSE (proc_is_excluded_asset ("/usr/share/fonts/truetype/noto/NotoSans.ttf"));
+  return TEST_PASS;
+}
+
 int
 test_adaptive_run (void)
 {
@@ -485,6 +562,8 @@ test_adaptive_run (void)
     { "test_session_burst_and_reuse_expert",      test_session_burst_and_reuse_expert },
     { "test_boot_phase_expert",                   test_boot_phase_expert },
     { "test_cooccur_expert",                      test_cooccur_expert },
+    { "test_cooccur_calibrated_with_many_daemons",test_cooccur_calibrated_with_many_daemons },
+    { "test_proc_base_and_asset_filters",         test_proc_base_and_asset_filters },
     { "test_hedge_meta_learner_adapts",           test_hedge_meta_learner_adapts },
     { "test_exponential_aging_habit_drift",       test_exponential_aging_habit_drift },
     { "test_bayesian_false_positive_suppression", test_bayesian_false_positive_suppression },

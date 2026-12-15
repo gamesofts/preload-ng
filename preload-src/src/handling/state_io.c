@@ -302,17 +302,19 @@ read_metrics (read_context_t *rc)
 {
   preload_metrics_t *m = &state->metrics;
   unsigned long long tot_l = 0, pred_h = 0, hit_b = 0, tot_b = 0, warm_b = 0;
+  unsigned long long prefetched_b = 0, yielded_c = 0;
   long long last_dec = 0, last_wall = 0;
 
   int parsed = sscanf (rc->line,
-                       "%lg %lg %lg %lg %lg %lg %lg %lg %llu %llu %llu %llu %lg %lg %lld %lld %llu",
+                       "%lg %lg %lg %lg %lg %lg %lg %lg %llu %llu %llu %llu %lg %lg %lld %lld %llu %llu %llu",
                        &m->expert_weights[0], &m->expert_weights[1],
                        &m->expert_weights[2], &m->expert_weights[3],
                        &m->expert_ema_loss[0], &m->expert_ema_loss[1],
                        &m->expert_ema_loss[2], &m->expert_ema_loss[3],
                        &tot_l, &pred_h, &hit_b, &tot_b,
                        &m->ema_launch_hit_rate, &m->ema_byte_hit_rate,
-                       &last_dec, &last_wall, &warm_b);
+                       &last_dec, &last_wall, &warm_b,
+                       &prefetched_b, &yielded_c);
 
   if (parsed >= 14) {
     m->total_launches = (uint64_t)tot_l;
@@ -325,6 +327,10 @@ read_metrics (read_context_t *rc)
       m->last_save_wall_time = (int64_t)last_wall;
     if (parsed >= 17)
       m->current_resident_cache_bytes = (uint64_t)warm_b;
+    if (parsed >= 18)
+      m->session_prefetched_bytes = (uint64_t)prefetched_b;
+    if (parsed >= 19)
+      m->session_yielded_cycles = (uint64_t)yielded_c;
   }
 }
 
@@ -640,7 +646,8 @@ write_metrics (write_context_t *wc)
                    "%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t"
                    "%" G_GUINT64_FORMAT "\t%" G_GUINT64_FORMAT "\t"
                    "%" G_GUINT64_FORMAT "\t%" G_GUINT64_FORMAT "\t"
-                   "%.6g\t%.6g\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%" G_GUINT64_FORMAT,
+                   "%.6g\t%.6g\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%" G_GUINT64_FORMAT
+                   "\t%" G_GUINT64_FORMAT "\t%" G_GUINT64_FORMAT,
                    m->expert_weights[0], m->expert_weights[1],
                    m->expert_weights[2], m->expert_weights[3],
                    m->expert_ema_loss[0], m->expert_ema_loss[1],
@@ -649,7 +656,9 @@ write_metrics (write_context_t *wc)
                    m->cache_hit_bytes, m->cache_total_bytes,
                    m->ema_launch_hit_rate, m->ema_byte_hit_rate,
                    m->last_decay_time, save_wall,
-                   m->current_resident_cache_bytes);
+                   m->current_resident_cache_bytes,
+                   m->session_prefetched_bytes,
+                   m->session_yielded_cycles);
   write_string (wc->line);
   write_ln ();
 }
