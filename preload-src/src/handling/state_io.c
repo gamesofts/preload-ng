@@ -301,18 +301,18 @@ static void
 read_metrics (read_context_t *rc)
 {
   preload_metrics_t *m = &state->metrics;
-  unsigned long long tot_l = 0, pred_h = 0, hit_b = 0, tot_b = 0;
+  unsigned long long tot_l = 0, pred_h = 0, hit_b = 0, tot_b = 0, warm_b = 0;
   long long last_dec = 0, last_wall = 0;
 
   int parsed = sscanf (rc->line,
-                       "%lg %lg %lg %lg %lg %lg %lg %lg %llu %llu %llu %llu %lg %lg %lld %lld",
+                       "%lg %lg %lg %lg %lg %lg %lg %lg %llu %llu %llu %llu %lg %lg %lld %lld %llu",
                        &m->expert_weights[0], &m->expert_weights[1],
                        &m->expert_weights[2], &m->expert_weights[3],
                        &m->expert_ema_loss[0], &m->expert_ema_loss[1],
                        &m->expert_ema_loss[2], &m->expert_ema_loss[3],
                        &tot_l, &pred_h, &hit_b, &tot_b,
                        &m->ema_launch_hit_rate, &m->ema_byte_hit_rate,
-                       &last_dec, &last_wall);
+                       &last_dec, &last_wall, &warm_b);
 
   if (parsed >= 14) {
     m->total_launches = (uint64_t)tot_l;
@@ -323,6 +323,8 @@ read_metrics (read_context_t *rc)
       m->last_decay_time = (int64_t)last_dec;
     if (parsed >= 16)
       m->last_save_wall_time = (int64_t)last_wall;
+    if (parsed >= 17)
+      m->current_resident_cache_bytes = (uint64_t)warm_b;
   }
 }
 
@@ -638,7 +640,7 @@ write_metrics (write_context_t *wc)
                    "%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t"
                    "%" G_GUINT64_FORMAT "\t%" G_GUINT64_FORMAT "\t"
                    "%" G_GUINT64_FORMAT "\t%" G_GUINT64_FORMAT "\t"
-                   "%.6g\t%.6g\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT,
+                   "%.6g\t%.6g\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%" G_GUINT64_FORMAT,
                    m->expert_weights[0], m->expert_weights[1],
                    m->expert_weights[2], m->expert_weights[3],
                    m->expert_ema_loss[0], m->expert_ema_loss[1],
@@ -646,7 +648,8 @@ write_metrics (write_context_t *wc)
                    m->total_launches, m->predicted_hits,
                    m->cache_hit_bytes, m->cache_total_bytes,
                    m->ema_launch_hit_rate, m->ema_byte_hit_rate,
-                   m->last_decay_time, save_wall);
+                   m->last_decay_time, save_wall,
+                   m->current_resident_cache_bytes);
   write_string (wc->line);
   write_ln ();
 }
@@ -710,10 +713,10 @@ preload_state_write_file (const char *statefile)
 
   tmpfile = g_strconcat (statefile, ".tmp", NULL);
 
-  fd = open (tmpfile, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0660);
+  fd = open (tmpfile, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
   if (fd < 0 && errno == EEXIST) {
     if (g_unlink (tmpfile) == 0)
-      fd = open (tmpfile, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0660);
+      fd = open (tmpfile, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
   }
 
   if (fd < 0) {
@@ -721,6 +724,9 @@ preload_state_write_file (const char *statefile)
     g_free (tmpfile);
     return errmsg;
   }
+
+  /* Explicitly ensure 0644 regardless of daemon umask so `preload --stats` works without sudo */
+  (void)fchmod (fd, 0644);
 
   f = g_io_channel_unix_new (fd);
   errmsg = write_state (f);

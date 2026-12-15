@@ -222,9 +222,11 @@ preload_state_print_stats (FILE *out)
   fprintf (out, "=== Preload-NG Adaptive Cache Telemetry ===\n");
   fprintf (out, "Active model time:       %" G_GINT64_FORMAT " s (%.1f h)\n",
            state->time, (double)state->time / 3600.0);
-  fprintf (out, "Algorithm:               %s (netlink=%s)\n",
+  fprintf (out, "Algorithm:               %s (%s)\n",
            conf->system.prediction_algorithm ? conf->system.prediction_algorithm : "Adaptive",
-           preload_proc_events_active () ? "active" : "polling");
+           autosave_statefile
+             ? (preload_proc_events_active () ? "netlink=active" : "netlink=polling")
+             : "state snapshot");
   fprintf (out, "Tracked exes / maps:     %u exes, %u maps (%u running)\n",
            state->exes ? g_hash_table_size (state->exes) : 0,
            state->maps ? g_hash_table_size (state->maps) : 0,
@@ -356,6 +358,9 @@ preload_state_run (const char *statefile)
   if (statefile && *statefile) {
     g_free (autosave_statefile);
     autosave_statefile = g_strdup (statefile);
-    g_timeout_add_seconds ((guint)conf->system.autosave, (GSourceFunc)preload_state_autosave, NULL);
+    /* Perform an initial snapshot 60s after startup so `--stats` reflects live
+     * learning promptly, then fall back to the configured `autosave` interval. */
+    guint first_save = (conf->system.autosave < 60) ? (guint)conf->system.autosave : 60U;
+    g_timeout_add_seconds (first_save, (GSourceFunc)preload_state_autosave, NULL);
   }
 }

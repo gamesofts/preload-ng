@@ -89,6 +89,21 @@ main (int argc, char **argv)
   preload_conf_load (ctx->conffile, !ctx->show_stats);
 
   if (ctx->show_stats) {
+    if (ctx->statefile && *ctx->statefile) {
+      if (access (ctx->statefile, R_OK) != 0) {
+        if (errno == EACCES) {
+          fprintf (stderr, "Warning: permission denied reading %s (try: sudo %s --stats)\n",
+                   ctx->statefile, PACKAGE);
+        } else if (errno == ENOENT) {
+          fprintf (stderr,
+                   "Note: state file %s does not exist yet.\n"
+                   "The running daemon saves its first snapshot 60s after startup (and every %ds),\n"
+                   "or you can flush live state immediately with: sudo kill -USR2 $(pidof preload)\n\n",
+                   ctx->statefile, conf->system.autosave);
+        }
+      }
+    }
+
     preload_state_load (ctx->statefile);
     if (preload_is_adaptive_algorithm ()) {
       adaptive_predict ();
