@@ -15,7 +15,7 @@ NC='\033[0m' # No Color
 # Configuration
 INSTALL_BIN="/usr/local/sbin"
 INSTALL_CONF="/etc"
-VAR_LIB="/usr/local/var/lib/preload"
+VAR_LIB="/var/lib/preload"
 SYSTEMD_DIR="/etc/systemd/system"
 OPENRC_DIR="/etc/init.d"
 
@@ -159,7 +159,9 @@ Type=simple
 StateDirectory=preload
 LogsDirectory=preload
 
-ExecStart=/usr/local/sbin/preload --foreground --logfile /var/log/preload/preload.log --verbose 9
+ExecStart=/usr/local/sbin/preload --foreground --logfile /var/log/preload/preload.log --verbose 4
+IOSchedulingClass=idle
+Nice=15
 
 Restart=on-failure
 RestartSec=5

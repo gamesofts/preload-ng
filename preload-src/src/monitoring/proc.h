@@ -1,42 +1,57 @@
 #ifndef PROC_H
 #define PROC_H
 
-/* preload_memory_t: structure holding information
- * about memory conditions of the system. */
+#include <stdint.h>
+#include <sys/types.h>
+#include <glib.h>
+
+/* preload_memory_t: system memory and pressure conditions (all sizes in KiB). */
 typedef struct _preload_memory_t
 {
-  /* runtime: */
-
-  /* all the following are in kilobytes (1024) */
-
-  int total;	/* total memory */
-  int free;	/* free memory */
-  int buffers;	/* buffers memory (block device metadata) */
-  int cached;	/* page-cache memory (file contents) */
+  int64_t total;          /* MemTotal */
+  int64_t free;           /* MemFree */
+  int64_t buffers;        /* Buffers */
+  int64_t cached;         /* Cached */
+  int64_t sreclaimable;   /* SReclaimable */
+  int64_t dirty;          /* Dirty */
+  int64_t writeback;      /* Writeback */
+  int64_t swap_total;     /* SwapTotal */
+  int64_t swap_free;      /* SwapFree */
 
   /* LRU list breakdown (Linux 2.6.28+) */
-  int active;         /* recently accessed pages */
-  int inactive;       /* less recently accessed pages */
-  int active_anon;    /* active anonymous pages (heap, stack) */
-  int inactive_anon;  /* inactive anonymous pages */
-  int active_file;    /* active file-backed pages */
-  int inactive_file;  /* inactive file-backed pages */
+  int64_t active;
+  int64_t inactive;
+  int64_t active_anon;
+  int64_t inactive_anon;
+  int64_t active_file;
+  int64_t inactive_file;
 
-  /* Available memory (Linux 3.14+, more accurate than free+cached) */
-  int available;      /* estimate of available memory for new allocations */
+  /* Available memory (Linux 3.14+) */
+  int64_t available;
 
-  int pagein;	/* total data paged (read) in since boot */
-  int pageout;	/* total data paged (written) out since boot */
+  /* Memory PSI some avg10 (0.0 - 100.0, -1.0 if unavailable) */
+  double mem_psi_some10;
 
+  int64_t pagein;         /* total data paged in since boot (KiB) */
+  int64_t pageout;        /* total data paged out since boot (KiB) */
 } preload_memory_t;
 
 /* read system memory information */
 void proc_get_memstat (preload_memory_t *mem);
 
-/* returns sum of length of maps, in bytes, or 0 if failed */
+/* returns sum of length of maps (and optionally read-only open files), in bytes, or 0 if failed */
 size_t proc_get_maps (pid_t pid, GHashTable *maps, GPtrArray **exemaps);
+
+/* collect read-only regular open files from /proc/<pid>/fd and append to exemaps */
+size_t proc_get_open_files (pid_t pid, GHashTable *maps, GPtrArray *exemaps, size_t max_total_bytes);
 
 /* foreach process running, passes pid as key and exe path as value */
 void proc_foreach (GHFunc func, gpointer user_data);
+
+/* check if a given path is accepted by prefix filter rules */
+gboolean proc_accept_file (const char *file, char * const *prefix);
+
+/* sanitize a /proc path (handles prelink, rejects deleted/non-absolute) */
+gboolean proc_sanitize_file (char *file);
 
 #endif

@@ -1,342 +1,571 @@
-/* readahead.c - read in advance a list of files, adding them to the page cache
+/* readahead.c - HDD-safe, residency-aware, disk-yielding readahead engine
  *
  * Copyright (C) 2005,2008  Behdad Esfahbod
+ * Copyright (C) 2024-2026  Preload-NG Contributors
  *
  * This file is part of preload.
- * 
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
- * MA  02110-1301  USA
  */
 
 #include "common.h"
 #include "readahead.h"
+#include "disk.h"
+#include "time_utils.h"
 #include "log.h"
 #include "conf.h"
 
 #include <sys/ioctl.h>
-#include <sys/wait.h>
 #include <linux/fs.h>
+#ifdef __linux__
+#include <linux/fiemap.h>
+#endif
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef IOPRIO_CLASS_IDLE
 #define IOPRIO_CLASS_IDLE 3
 #endif
+#ifndef IOPRIO_WHO_PROCESS
+#define IOPRIO_WHO_PROCESS 1
+#endif
 
-static void
-set_block(preload_map_t *file, gboolean use_inode)
+/* 16 MB window for mincore() -> 4096 bytes on heap/stack per call */
+#define MINCORE_WINDOW_BYTES  (16UL * 1024UL * 1024UL)
+/* 2 MB chunk size for readahead() calls so kernel bdi->ra_pages doesn't truncate */
+#define READAHEAD_CHUNK_BYTES (2UL * 1024UL * 1024UL)
+/* Merge small intra-file gaps <= 64 KB on rotational HDDs to save head seeks */
+#define HDD_MERGE_GAP_BYTES   (64UL * 1024UL)
+/* Skip prefetch if >= 95% of pages are already resident in Linux page cache */
+#define RESIDENT_SKIP_RATIO   0.95
+
+/* Open file read-only without updating atime; falls back cleanly if non-root gets EPERM. */
+static int
+open_readonly_noatime (const char *path)
 {
-  int fd = -1;
-  int block = 0;
-  struct stat buf;
+  int fd;
+  int base_flags = O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
 
-  /* in case we can get block, set to 0 to not retry */
-  file->block = 0;
+#ifdef O_NOATIME
+  fd = open (path, base_flags | O_NOATIME);
+  if (fd >= 0 || errno != EPERM)
+    return fd;
+#endif
+  return open (path, base_flags);
+}
 
-  fd = open(file->path, O_RDONLY);
+gboolean
+preload_measure_residency (const char *path,
+                           size_t offset,
+                           size_t length,
+                           size_t *out_resident_bytes,
+                           size_t *out_total_bytes)
+{
+  int fd;
+  struct stat st;
+  size_t page_size;
+  size_t file_size;
+  size_t end;
+  size_t cur_off;
+  size_t total_pages = 0;
+  size_t resident_pages = 0;
+
+  if (out_resident_bytes) *out_resident_bytes = 0;
+  if (out_total_bytes) *out_total_bytes = 0;
+
+  if (!path || length == 0)
+    return FALSE;
+
+  fd = open_readonly_noatime (path);
   if (fd < 0)
-    return;
-  
-  if (0 > fstat (fd, &buf)) {
-    close(fd);
-    return;
+    return FALSE;
+
+  if (fstat (fd, &st) != 0 || !S_ISREG (st.st_mode) || st.st_size <= 0) {
+    close (fd);
+    return FALSE;
   }
 
-#ifdef FIBMAP
-  if (!use_inode)
-    {
-      block = file->offset / buf.st_blksize;
-      if (0 > ioctl (fd, FIBMAP, &block))
-	block = 0;
+  file_size = (size_t)st.st_size;
+  if (offset >= file_size) {
+    close (fd);
+    return FALSE;
+  }
+
+  end = offset + length;
+  if (end < offset || end > file_size)
+    end = file_size;
+
+  page_size = (size_t)sysconf (_SC_PAGESIZE);
+  if (page_size == 0)
+    page_size = 4096;
+
+  /* Align start down to page boundary */
+  cur_off = offset & ~(page_size - 1);
+
+  while (cur_off < end) {
+    size_t win_len = end - cur_off;
+    size_t num_pages;
+    void *addr;
+    unsigned char *vec;
+    size_t p;
+
+    if (win_len > MINCORE_WINDOW_BYTES)
+      win_len = MINCORE_WINDOW_BYTES;
+
+    num_pages = (win_len + page_size - 1) / page_size;
+    addr = mmap (NULL, win_len, PROT_READ, MAP_PRIVATE, fd, (off_t)cur_off);
+    if (addr == MAP_FAILED) {
+      close (fd);
+      return FALSE;
+    }
+
+    vec = g_malloc (num_pages);
+    if (mincore (addr, win_len, vec) == 0) {
+      for (p = 0; p < num_pages; p++) {
+        if (vec[p] & 1)
+          resident_pages++;
+      }
+      total_pages += num_pages;
+    } else {
+      g_free (vec);
+      munmap (addr, win_len);
+      close (fd);
+      return FALSE;
+    }
+
+    g_free (vec);
+    munmap (addr, win_len);
+    cur_off += win_len;
+  }
+
+  close (fd);
+
+  if (total_pages == 0)
+    return FALSE;
+
+  size_t actual_bytes = end - offset;
+  size_t res_bytes = (size_t)(((double)resident_pages / (double)total_pages) * (double)actual_bytes);
+  if (res_bytes > actual_bytes)
+    res_bytes = actual_bytes;
+
+  if (out_resident_bytes) *out_resident_bytes = res_bytes;
+  if (out_total_bytes) *out_total_bytes = actual_bytes;
+  return TRUE;
+}
+
+int64_t
+preload_resolve_disk_block (const char *path,
+                            size_t offset,
+                            gboolean use_inode,
+                            uint64_t *out_dev,
+                            uint64_t *out_ino,
+                            int64_t *out_mtime)
+{
+  int fd;
+  struct stat st;
+  int64_t block = 0;
+
+  if (!path)
+    return 0;
+
+  fd = open_readonly_noatime (path);
+  if (fd < 0)
+    return 0;
+
+  if (fstat (fd, &st) != 0) {
+    close (fd);
+    return 0;
+  }
+
+  if (out_dev) *out_dev = (uint64_t)st.st_dev;
+  if (out_ino) *out_ino = (uint64_t)st.st_ino;
+  if (out_mtime) *out_mtime = (int64_t)st.st_mtime;
+
+  if (!use_inode && S_ISREG (st.st_mode)) {
+#if defined(__linux__) && defined(FS_IOC_FIEMAP)
+    /* Prefer modern 64-bit FS_IOC_FIEMAP (works on ext4/xfs/btrfs without root!) */
+    struct {
+      struct fiemap fm;
+      struct fiemap_extent ext;
+    } fm_req;
+
+    memset (&fm_req, 0, sizeof (fm_req));
+    fm_req.fm.fm_start = (uint64_t)offset;
+    fm_req.fm.fm_length = (uint64_t)(st.st_blksize > 0 ? st.st_blksize : 4096);
+    fm_req.fm.fm_extent_count = 1;
+
+    if (ioctl (fd, FS_IOC_FIEMAP, &fm_req.fm) == 0 && fm_req.fm.fm_mapped_extents > 0) {
+      /* Physical byte offset on disk (shifted to 4KB blocks to keep magnitude tidy) */
+      block = (int64_t)(fm_req.ext.fe_physical >> 12);
     }
 #endif
 
-  /* Keep real block ordering when FIBMAP succeeds; inode is only the configured
-   * strategy or the fallback when block lookup is unavailable. */
-  if (use_inode || block == 0)
-    block = buf.st_ino;
+#ifdef FIBMAP
+    if (block == 0 && st.st_blksize > 0) {
+      int fib = (int)(offset / (size_t)st.st_blksize);
+      if (ioctl (fd, FIBMAP, &fib) == 0 && fib > 0) {
+        block = (int64_t)fib;
+      }
+    }
+#endif
+  }
 
-  file->block = block;
+  if (use_inode || block <= 0)
+    block = (int64_t)st.st_ino;
 
   close (fd);
+  return block;
 }
 
-
-/* Compare files by path */
-static int
-map_path_compare (const preload_map_t **pa, const preload_map_t **pb)
+typedef struct _cold_extent_t
 {
-  const preload_map_t *a = *pa, *b = *pb;
-  int i;
-  
-  i = strcmp(a->path, b->path);
-  if (!i) /* same file - use safe comparison to avoid overflow */
-    i = (a->offset > b->offset) - (a->offset < b->offset);
-  if (!i) /* same offset?! */
-    i = (b->length > a->length) - (b->length < a->length);
+  preload_map_t *map;
+  const char *path;
+  size_t offset;
+  size_t length;
+  int64_t block;
+  uint64_t dev;
+  gboolean rotational;
+} cold_extent_t;
 
-  return i;
-}
-
-/* Compare files by block */
 static int
-map_block_compare (const preload_map_t **pa, const preload_map_t **pb)
+extent_path_compare (const void *pa, const void *pb)
 {
-  const preload_map_t *a = *pa, *b = *pb;
-  int i;
-  
-  /* Use safe comparison to avoid integer overflow */
-  i = (a->block > b->block) - (a->block < b->block);
-  if (!i) /* no block? */
-    i = strcmp(a->path, b->path);
-  if (!i) /* same file */
-    i = (a->offset > b->offset) - (a->offset < b->offset);
-  if (!i) /* same offset?! */
-    i = (b->length > a->length) - (b->length < a->length);
-
-  return i;
+  const cold_extent_t *a = (const cold_extent_t *)pa;
+  const cold_extent_t *b = (const cold_extent_t *)pb;
+  int c = strcmp (a->path, b->path);
+  if (c != 0)
+    return c;
+  if (a->offset != b->offset)
+    return (a->offset > b->offset) - (a->offset < b->offset);
+  return (b->length > a->length) - (b->length < a->length);
 }
 
-static int procs = 0;
-
-static void
-wait_for_children (void)
-{
-  /* wait for child processes to terminate */
-  while (procs > 0)
-    {
-      int status;
-      if (wait (&status) > 0)
-	procs--;
-    }
-}
-
-/*
- * try_readahead_with_fallback - Attempt to prefetch file data into page cache
- *
- * This function first tries the readahead(2) syscall. If that fails with
- * EINVAL or ENOSYS (unsupported filesystem or older kernel), it falls back
- * to mmap()+madvise(MADV_WILLNEED)+munmap().
- *
- * IMPORTANT: readahead(2) is ADVISORY - the kernel may ignore the request
- * under memory pressure. This is by design per the Linux kernel documentation.
- *
- * Edge cases handled:
- * - Files in /proc/ and /sys/ cannot use madvise fallback (mmap fails)
- * - NFS has limited readahead support, fallback helps
- * - Page alignment is required for madvise
- *
- * Returns: 0 on success, -1 on failure
- */
 static int
-try_readahead_with_fallback(int fd, off_t offset, size_t length)
+extent_block_compare (const void *pa, const void *pb)
+{
+  const cold_extent_t *a = (const cold_extent_t *)pa;
+  const cold_extent_t *b = (const cold_extent_t *)pb;
+  /* Group by block device first so each spindle gets a clean elevator sweep */
+  if (a->dev != b->dev)
+    return (a->dev > b->dev) - (a->dev < b->dev);
+  if (a->block != b->block)
+    return (a->block > b->block) - (a->block < b->block);
+  return extent_path_compare (pa, pb);
+}
+
+/* Chunked prefetch of [offset, offset+length) on an open fd with fallbacks. */
+static int
+prefetch_fd_chunk (int fd, off_t offset, size_t length)
 {
   int ret;
-  void *addr;
-  size_t page_size;
-  off_t aligned_offset;
-  size_t aligned_length;
 
-  /* Try readahead first - it's faster when supported */
-  ret = readahead(fd, offset, length);
-  if (ret == 0) {
-    return 0; /* Success */
-  }
-  
-  /* readahead failed - check if we should try fallback */
-  if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) {
-    /* Actual error (e.g., I/O error, bad fd), don't fallback */
+#ifdef __linux__
+  ret = readahead (fd, offset, length);
+  if (ret == 0)
+    return 0;
+  if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP)
     return -1;
-  }
-  
-  /* Fallback to mmap + madvise(MADV_WILLNEED) */
-  page_size = getpagesize();
-  
-  /* Align offset to page boundary (required for mmap) */
-  aligned_offset = offset & ~(off_t)(page_size - 1);
-  aligned_length = length + (offset - aligned_offset);
-  
-  /* Round up length to page boundary */
+#endif
+
+#ifdef POSIX_FADV_WILLNEED
+  ret = posix_fadvise (fd, offset, (off_t)length, POSIX_FADV_WILLNEED);
+  if (ret == 0)
+    return 0;
+#endif
+
+  /* Fallback: mmap + madvise(MADV_WILLNEED) */
+  size_t page_size = (size_t)sysconf (_SC_PAGESIZE);
+  if (page_size == 0)
+    page_size = 4096;
+
+  off_t aligned_offset = offset & ~(off_t)(page_size - 1);
+  size_t aligned_length = length + (size_t)(offset - aligned_offset);
   aligned_length = (aligned_length + page_size - 1) & ~(page_size - 1);
-  
-  addr = mmap(NULL, aligned_length, PROT_READ, MAP_PRIVATE, fd, aligned_offset);
-  if (addr == MAP_FAILED) {
-    /* mmap failed - this is expected for pseudo-filesystems like /proc, /sys */
+
+  void *addr = mmap (NULL, aligned_length, PROT_READ, MAP_PRIVATE, fd, aligned_offset);
+  if (addr == MAP_FAILED)
     return -1;
-  }
-  
-  /*
-   * MADV_WILLNEED: Tell kernel we expect to access this region soon.
-   * Note: Unlike readahead, this may block on some implementations.
-   */
-  ret = madvise(addr, aligned_length, MADV_WILLNEED);
-  
-  /* Always unmap regardless of madvise result */
-  munmap(addr, aligned_length);
-  
+
+  ret = madvise (addr, aligned_length, MADV_WILLNEED);
+  munmap (addr, aligned_length);
   return ret;
 }
 
-static void
-process_file(const char *path, size_t offset, size_t length)
+/* Prefetch a merged range in 2MB chunks, yielding immediately if foreground disk I/O spikes. */
+static uint64_t
+prefetch_file_range (const char *path,
+                     size_t offset,
+                     size_t length,
+                     gboolean check_busy,
+                     int busy_threshold_pct,
+                     gboolean *out_yielded)
 {
-  int fd = -1;
-  int maxprocs = conf->system.maxprocs;
+  int fd;
+  struct stat st;
+  size_t file_size, end, pos;
+  uint64_t issued = 0;
 
-  if (procs >= maxprocs)
-    wait_for_children ();
+  fd = open_readonly_noatime (path);
+  if (fd < 0)
+    return 0;
 
-  if (maxprocs > 0)
-    {
-      /* parallel reading */
-
-      int status = fork();
-
-      if (status == -1)
-        {
-	  /* ignore error, return */
-	  return;
-	}
-
-      /* return immediately in the parent */
-      if (status > 0)
-        {
-	  procs++;
-	  return;
-	}
-    }
-
-  fd = open(path,
-	      O_RDONLY
-	    | O_NOCTTY
-#ifdef O_NOATIME
-	    | O_NOATIME
-#endif
-	   );
-  if (fd >= 0)
-    {
-      /* Use readahead with madvise fallback */
-      try_readahead_with_fallback(fd, offset, length);
-
-      close (fd);
-    }
-
-  if (maxprocs > 0)
-    {
-      /* we're in a child process, exit */
-      exit (0);
-    }
-}
-
-static void
-sort_by_block_or_inode (preload_map_t **files, int file_count)
-{
-  int i;
-  gboolean need_block = FALSE;
-
-  /* first see if any file doesn't have block/inode info */
-  for (i=0; i<file_count; i++)
-    if (files[i]->block == -1)
-      {
-	need_block = TRUE;
-	break;
-      }
-
-  if (need_block)
-    {
-      /* Sorting by path, to make stat fast. */
-      qsort(files, file_count, sizeof(*files), (GCompareFunc)map_path_compare);
-
-      for (i=0; i<file_count; i++)
-	if (files[i]->block == -1)
-	  set_block (files[i], conf->system.sortstrategy == SORT_INODE);
-    }
-
-  /* Sorting by block. */
-  qsort(files, file_count, sizeof(*files), (GCompareFunc)map_block_compare);
-}
-
-static void
-sort_files (preload_map_t **files, int file_count)
-{
-  switch (conf->system.sortstrategy) {
-    case SORT_NONE:
-      break;
-
-    case SORT_PATH:
-      qsort(files, file_count, sizeof(*files), (GCompareFunc)map_path_compare);
-      break;
-
-    case SORT_INODE:
-    case SORT_BLOCK:
-      sort_by_block_or_inode (files, file_count);
-      break;
-
-    default:
-      g_warning ("Invalid value for config key system.sortstrategy: %d",
-		 conf->system.sortstrategy);
-      /* avoid warning every time */
-      conf->system.sortstrategy = SORT_BLOCK;
-      break;
+  if (fstat (fd, &st) != 0 || !S_ISREG (st.st_mode) || st.st_size <= 0) {
+    close (fd);
+    return 0;
   }
+
+  file_size = (size_t)st.st_size;
+  if (offset >= file_size) {
+    close (fd);
+    return 0;
+  }
+
+  end = offset + length;
+  if (end < offset || end > file_size)
+    end = file_size;
+
+  pos = offset;
+  while (pos < end) {
+    size_t chunk = end - pos;
+    if (chunk > READAHEAD_CHUNK_BYTES)
+      chunk = READAHEAD_CHUNK_BYTES;
+
+    if (check_busy && issued > 0 && (issued % (4UL * 1024UL * 1024UL)) == 0) {
+      if (preload_disk_is_busy (busy_threshold_pct)) {
+        if (out_yielded)
+          *out_yielded = TRUE;
+        break;
+      }
+    }
+
+    if (prefetch_fd_chunk (fd, (off_t)pos, chunk) == 0) {
+      issued += chunk;
+    } else {
+      break;
+    }
+
+    pos += chunk;
+  }
+
+  close (fd);
+  return issued;
+}
+
+int
+preload_readahead_budget (preload_map_t **files,
+                          int file_count,
+                          size_t io_budget_bytes,
+                          preload_readahead_stats_t *out_stats)
+{
+  preload_readahead_stats_t stats;
+  memset (&stats, 0, sizeof (stats));
+
+  if (!files || file_count <= 0) {
+    if (out_stats) *out_stats = stats;
+    return 0;
+  }
+
+  /* Set I/O priority to IDLE class (priority data = 0 per Linux ioprio.h)
+   * so the kernel block scheduler always puts user I/O ahead of preload. */
+#ifdef SYS_ioprio_set
+  (void)syscall (SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, (IOPRIO_CLASS_IDLE << 13) | 0);
+#endif
+
+  int busy_thresh = conf->system.iobusypct > 0 ? conf->system.iobusypct : 25;
+  int64_t now_boot = preload_get_boottime ();
+  if (now_boot < 0) now_boot = 0;
+
+  /* Step 1: Inspect page-cache residency via mincore() (ZERO disk I/O!).
+   * Skip files already resident in RAM and collect only cold files up to io_budget_bytes. */
+  cold_extent_t *cold = g_new0 (cold_extent_t, (size_t)file_count);
+  int cold_count = 0;
+  size_t planned_cold_bytes = 0;
+  gboolean any_rotational = FALSE;
+
+  for (int i = 0; i < file_count; i++) {
+    preload_map_t *m = files[i];
+    size_t res_bytes = 0, tot_bytes = 0;
+
+    if (!m || !m->path || m->length == 0)
+      continue;
+
+    if (!preload_measure_residency (m->path, m->offset, m->length, &res_bytes, &tot_bytes)) {
+      /* File missing or unreadable; skip cleanly */
+      continue;
+    }
+
+    m->last_checked = now_boot;
+    m->resident_ratio = (tot_bytes > 0) ? ((double)res_bytes / (double)tot_bytes) : 1.0;
+
+    if (m->resident_ratio >= RESIDENT_SKIP_RATIO) {
+      stats.files_skipped_resident++;
+      stats.already_resident_bytes += res_bytes;
+      continue;
+    }
+
+    /* Respect per-cycle cold I/O budget so HDD never stutters */
+    if (io_budget_bytes > 0 && planned_cold_bytes >= io_budget_bytes) {
+      continue;
+    }
+
+    size_t cold_bytes = (tot_bytes > res_bytes) ? (tot_bytes - res_bytes) : tot_bytes;
+    size_t req_len = m->length;
+    if (io_budget_bytes > 0 && planned_cold_bytes + cold_bytes > io_budget_bytes && cold_count > 0) {
+      /* Stop adding further files once budget is filled */
+      continue;
+    }
+
+    cold[cold_count].map = m;
+    cold[cold_count].path = m->path;
+    cold[cold_count].offset = m->offset;
+    cold[cold_count].length = req_len;
+    cold[cold_count].block = m->block;
+    cold[cold_count].dev = m->dev;
+    cold[cold_count].rotational = preload_disk_is_rotational (m->path);
+    if (cold[cold_count].rotational)
+      any_rotational = TRUE;
+
+    cold_count++;
+    planned_cold_bytes += cold_bytes;
+  }
+
+  /* If everything we want is ALREADY in page cache, we are done with ZERO disk I/O! */
+  if (cold_count == 0) {
+    g_free (cold);
+    if (out_stats) *out_stats = stats;
+    return 0;
+  }
+
+  /* Step 2: Check foreground disk contention before touching the disk */
+  if (preload_disk_is_busy (busy_thresh)) {
+    stats.yielded_to_disk = TRUE;
+    g_debug ("Disk busy (>= %d%% or IO PSI active), yielding %d cold prefetch extents",
+             busy_thresh, cold_count);
+    g_free (cold);
+    if (out_stats) *out_stats = stats;
+    return 0;
+  }
+
+  /* Step 3: Sort cold extents to minimize HDD head seeks (skipped on pure SSD) */
+  int sort_strat = conf->system.sortstrategy;
+  if (!any_rotational && sort_strat == SORT_BLOCK) {
+    /* On SSD/NVMe, skip expensive FIEMAP ioctls; simple path sort enables range merging */
+    qsort (cold, (size_t)cold_count, sizeof (cold_extent_t), extent_path_compare);
+  } else if (sort_strat == SORT_BLOCK || sort_strat == SORT_INODE) {
+    gboolean use_inode = (sort_strat == SORT_INODE);
+    gboolean need_lookup = FALSE;
+
+    for (int i = 0; i < cold_count; i++) {
+      if (cold[i].block < 0) {
+        need_lookup = TRUE;
+        break;
+      }
+    }
+
+    if (need_lookup) {
+      /* Path-sort first for fast dentry/inode cache lookup */
+      qsort (cold, (size_t)cold_count, sizeof (cold_extent_t), extent_path_compare);
+      for (int i = 0; i < cold_count; i++) {
+        if (cold[i].block < 0) {
+          uint64_t dev = 0, ino = 0;
+          int64_t mtime = 0;
+          int64_t blk = preload_resolve_disk_block (cold[i].path, cold[i].offset,
+                                                    use_inode, &dev, &ino, &mtime);
+          cold[i].block = blk;
+          cold[i].dev = dev;
+          if (cold[i].map) {
+            cold[i].map->block = blk;
+            cold[i].map->dev = dev;
+            cold[i].map->ino = ino;
+            cold[i].map->mtime = mtime;
+          }
+        }
+      }
+    }
+
+    qsort (cold, (size_t)cold_count, sizeof (cold_extent_t), extent_block_compare);
+  } else if (sort_strat == SORT_PATH) {
+    qsort (cold, (size_t)cold_count, sizeof (cold_extent_t), extent_path_compare);
+  }
+
+  /* Step 4: Merge overlapping/adjacent ranges (and small HDD gaps <= 64KB)
+   * and stream sequentially without fork storms. */
+  const char *cur_path = NULL;
+  size_t cur_off = 0;
+  size_t cur_end = 0;
+  gboolean cur_rot = TRUE;
+  int merge_start_idx = 0;
+
+  for (int i = 0; i < cold_count; i++) {
+    size_t gap = cold[i].rotational ? HDD_MERGE_GAP_BYTES : 0;
+    size_t next_off = cold[i].offset;
+    size_t next_end = cold[i].offset + cold[i].length;
+
+    if (cur_path &&
+        strcmp (cur_path, cold[i].path) == 0 &&
+        next_off >= cur_off &&
+        next_off <= cur_end + gap) {
+      /* Properly extend end without ever shrinking (fixes legacy bug) */
+      if (next_end > cur_end)
+        cur_end = next_end;
+      continue;
+    }
+
+    if (cur_path) {
+      gboolean yielded = FALSE;
+      uint64_t done = prefetch_file_range (cur_path, cur_off, cur_end - cur_off,
+                                           cur_rot, busy_thresh, &yielded);
+      if (done > 0) {
+        stats.files_processed++;
+        stats.prefetched_bytes += done;
+        for (int j = merge_start_idx; j < i; j++) {
+          if (cold[j].map) {
+            cold[j].map->last_prefetched = now_boot;
+            cold[j].map->resident_ratio = 1.0;
+          }
+        }
+      }
+      if (yielded || (cur_rot && preload_disk_is_busy (busy_thresh))) {
+        stats.yielded_to_disk = TRUE;
+        cur_path = NULL;
+        break;
+      }
+    }
+
+    cur_path = cold[i].path;
+    cur_off = next_off;
+    cur_end = next_end;
+    cur_rot = cold[i].rotational;
+    merge_start_idx = i;
+  }
+
+  if (cur_path && !stats.yielded_to_disk) {
+    gboolean yielded = FALSE;
+    uint64_t done = prefetch_file_range (cur_path, cur_off, cur_end - cur_off,
+                                         cur_rot, busy_thresh, &yielded);
+    if (done > 0) {
+      stats.files_processed++;
+      stats.prefetched_bytes += done;
+      for (int j = merge_start_idx; j < cold_count; j++) {
+        if (cold[j].map) {
+          cold[j].map->last_prefetched = now_boot;
+          cold[j].map->resident_ratio = 1.0;
+        }
+      }
+    }
+    if (yielded)
+      stats.yielded_to_disk = TRUE;
+  }
+
+  g_free (cold);
+  if (out_stats) *out_stats = stats;
+  return stats.files_processed;
 }
 
 int
 preload_readahead (preload_map_t **files, int file_count)
 {
-  int i;
-  const char *path = NULL;
-  size_t offset = 0, length = 0;
-  int processed = 0;
-
-  /* Set IO Priority to IDLE to avoid slowing down foreground apps */
-  syscall(SYS_ioprio_set, 1, 0, (IOPRIO_CLASS_IDLE << 13) | 7);
-
-  sort_files (files, file_count);
-  for (i=0; i<file_count; i++)
-    {
-      if (path &&
-	  offset <= files[i]->offset &&
-	  offset + length >= files[i]->offset &&
-	  0 == strcmp (path, files[i]->path))
-        {
-	  /* merge requests */
-	  length = files[i]->offset + files[i]->length - offset;
-	  continue;
-	}
-
-      if (path)
-        {
-	  process_file(path, offset, length);
-	  processed++;
-	  path = NULL;
-	}
-
-      path   = files[i]->path;
-      offset = files[i]->offset;
-      length = files[i]->length;
-    }
-
-  if (path)
-    {
-      process_file(path, offset, length);
-      processed++;
-      path = NULL;
-    }
-
-  wait_for_children ();
-
-  return processed;
+  size_t budget = (conf->system.iobudget > 0)
+                    ? ((size_t)conf->system.iobudget * 1024UL * 1024UL)
+                    : (32UL * 1024UL * 1024UL);
+  return preload_readahead_budget (files, file_count, budget, NULL);
 }

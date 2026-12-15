@@ -1,6 +1,6 @@
-/* vomm.h - Variable Order Markov Model (Hybrid VOMM + DG) header
+/* vomm.h - Bounded Suffix-Tree Variable Order Markov Model (PPM-C)
  *
- * Copyright (C) 2025  Preload-NG Team
+ * Copyright (C) 2025-2026  Preload-NG Contributors
  *
  * This file is part of preload.
  */
@@ -9,52 +9,53 @@
 #define VOMM_H
 
 #include <glib.h>
-#include "state.h"
+#include "exe.h"
 
-/* 
- * VOMM Node and System structs are opaque.
- * Use the provided API functions to interact with them.
- * This ensures internal invariants (like history_length) are maintained.
- */
+/* Opaque VOMM Node structure */
 typedef struct _vomm_node_t vomm_node_t;
-typedef struct _vomm_system_t vomm_system_t;
 
-/* Core Functions */
-gboolean vomm_init(void);
-void vomm_cleanup(void);
-gboolean vomm_is_initialized(void);
-/* Returns TRUE when the tree contains usable unigram or transition evidence. */
-gboolean vomm_has_model(void);
-/* Drops borrowed executable pointers before the owning state object is freed. */
-void vomm_forget_exe(preload_exe_t *exe);
+/* Initialize the VOMM system */
+gboolean vomm_init (void);
 
-/* 
- * Updates the VOMM model with a new execution event.
- * Adds the sequence to the tree and updates frequencies.
- *
- * This function stores the exe pointer; caller must ensure exe remains valid until vomm_cleanup.
- * If exe is NULL, the function returns immediately.
- */
-void vomm_update(preload_exe_t *exe);
+/* Check if VOMM system has been initialized */
+gboolean vomm_is_initialized (void);
 
-/* 
- * Predicts the next likely files to be needed based on the current context.
- * Uses Hybrid approach:
- * 1. PPM (Prediction by Partial Matching) - Order k
- * 2. Dependency Graph (DG) - Fallback
- */
-void vomm_predict(void);
+/* Check if VOMM has any learned unigram/transition model */
+gboolean vomm_has_model (void);
 
-/* Persistence */
+/* Remove references to an executable before it is freed */
+void vomm_forget_exe (preload_exe_t *exe);
+
+/* Clean up VOMM memory */
+void vomm_cleanup (void);
+
+/* Update the VOMM suffix tree with a new execution event (order 0..MAX_VOMM_DEPTH) */
+void vomm_update (preload_exe_t *exe);
+
+/* Apply exponential aging factor (0 < factor < 1) and prune near-zero nodes */
+void vomm_apply_decay (double factor);
+
+/* Compute calibrated PPM-C probability estimates into each exe's expert_probs[PRELOAD_EXPERT_VOMM]
+ * (or directly into exe->lnprob when standalone_bid is TRUE). */
+void vomm_predict_calibrated (gboolean standalone_bid);
+
+/* Standalone VOMM prediction entry point (updates exe->lnprob) */
+void vomm_predict (void);
+
+/* Hydrate VOMM model from legacy Markov state */
+void vomm_hydrate_from_state (void);
+
+/* Persistence Helpers */
 typedef void (*VommNodeWriter)(gint64 id, gint64 exe_seq, int count, gint64 parent_id, gpointer user_data);
-void vomm_export_state(VommNodeWriter writer, gpointer user_data);
-void vomm_import_node(gint64 id, preload_exe_t *exe, int count, gint64 parent_id);
-void vomm_import_done(void);
+typedef void (*VommNodeWeightWriter)(gint64 id, gint64 exe_seq, double weight, gint64 parent_id, gpointer user_data);
 
-/* 
- * Hydrate VOMM model from legacy Markov state.
- * Should be called after loading state from disk.
- */
-void vomm_hydrate_from_state(void);
+/* Export tree structure (legacy int count writer + float weight writer) */
+void vomm_export_state (VommNodeWriter writer, gpointer user_data);
+void vomm_export_state_weighted (VommNodeWeightWriter writer, gpointer user_data);
+
+/* Import nodes during state load */
+void vomm_import_node (gint64 id, preload_exe_t *exe, int count, gint64 parent_id);
+void vomm_import_node_weighted (gint64 id, preload_exe_t *exe, double weight, gint64 parent_id);
+void vomm_import_done (void);
 
 #endif /* VOMM_H */

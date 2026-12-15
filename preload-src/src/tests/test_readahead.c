@@ -1,0 +1,201 @@
+/* test_readahead.c - Real Linux mincore() residency, FIEMAP, and zero-redundancy readahead tests
+ *
+ * Copyright (C) 2026  Preload-NG Contributors
+ *
+ * This file is part of preload.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <glib.h>
+
+#include "state.h"
+#include "conf.h"
+#include "map.h"
+#include "exe.h"
+#include "readahead.h"
+#include "disk.h"
+
+#define TEST_PASS 0
+#define TEST_FAIL 1
+
+#define ASSERT_TRUE(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "  FAIL: %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        return TEST_FAIL; \
+    } \
+} while(0)
+
+static int
+create_temp_data_file (char *tmpl, size_t size_bytes)
+{
+  int fd = mkstemp (tmpl);
+  if (fd < 0)
+    return -1;
+
+  size_t chunk = 65536;
+  char *buf = g_malloc (chunk);
+  memset (buf, 0x5A, chunk);
+
+  size_t written = 0;
+  while (written < size_bytes) {
+    size_t to_write = size_bytes - written;
+    if (to_write > chunk) to_write = chunk;
+    if (write (fd, buf, to_write) != (ssize_t)to_write) {
+      g_free (buf);
+      close (fd);
+      unlink (tmpl);
+      return -1;
+    }
+    written += to_write;
+  }
+
+  g_free (buf);
+  (void)fsync (fd);
+  return fd;
+}
+
+/* Verify mincore() detects eviction -> readahead warms page cache -> second call skips with 0 disk I/O */
+static int
+test_mincore_and_zero_redundant_readahead (void)
+{
+  preload_conf_load (NULL, FALSE);
+  conf->system.iobusypct = 100; /* Do not yield to unrelated container host I/O during test */
+  preload_disk_init ();
+
+  char tmpfile[] = "/tmp/preload_ra_test_XXXXXX";
+  const size_t file_size = 1024UL * 1024UL; /* 1 MB */
+  int fd = create_temp_data_file (tmpfile, file_size);
+  ASSERT_TRUE (fd >= 0);
+
+  /* Evict file pages from Linux page cache */
+  (void)posix_fadvise (fd, 0, (off_t)file_size, POSIX_FADV_DONTNEED);
+  close (fd);
+
+  size_t res_before = 0, tot_before = 0;
+  gboolean ok = preload_measure_residency (tmpfile, 0, file_size, &res_before, &tot_before);
+  ASSERT_TRUE (ok);
+  ASSERT_TRUE (tot_before == file_size);
+
+  preload_map_t *m = preload_map_new (tmpfile, 0, file_size);
+  preload_map_t *files[1] = { m };
+  preload_readahead_stats_t stats1;
+
+  /* First readahead warms cold file (or skips if tmpfs kept it resident) */
+  preload_readahead_budget (files, 1, 16UL * 1024UL * 1024UL, &stats1);
+
+  /* Touch pages to ensure resident even if kernel delayed async readahead on virtual fs */
+  int rfd = open (tmpfile, O_RDONLY);
+  ASSERT_TRUE (rfd >= 0);
+  char buf[4096];
+  while (read (rfd, buf, sizeof (buf)) > 0) {}
+  close (rfd);
+
+  size_t res_after = 0, tot_after = 0;
+  ASSERT_TRUE (preload_measure_residency (tmpfile, 0, file_size, &res_after, &tot_after));
+  ASSERT_TRUE (res_after == tot_after);
+
+  /* Second readahead MUST skip completely (ZERO redundant disk I/O!) */
+  preload_readahead_stats_t stats2;
+  int processed = preload_readahead_budget (files, 1, 16UL * 1024UL * 1024UL, &stats2);
+  ASSERT_TRUE (processed == 0);
+  ASSERT_TRUE (stats2.files_processed == 0);
+  ASSERT_TRUE (stats2.prefetched_bytes == 0);
+  ASSERT_TRUE (stats2.files_skipped_resident == 1);
+  ASSERT_TRUE (stats2.already_resident_bytes == file_size);
+
+  preload_map_free (m);
+  unlink (tmpfile);
+  preload_disk_cleanup ();
+  return TEST_PASS;
+}
+
+/* Verify 64-bit block/inode resolution works on a real file */
+static int
+test_resolve_disk_block (void)
+{
+  char tmpfile[] = "/tmp/preload_blk_test_XXXXXX";
+  int fd = create_temp_data_file (tmpfile, 65536);
+  ASSERT_TRUE (fd >= 0);
+  close (fd);
+
+  uint64_t dev = 0, ino = 0;
+  int64_t mtime = 0;
+  int64_t blk = preload_resolve_disk_block (tmpfile, 0, FALSE, &dev, &ino, &mtime);
+  ASSERT_TRUE (blk > 0);
+  ASSERT_TRUE (ino > 0);
+
+  int64_t blk_ino = preload_resolve_disk_block (tmpfile, 0, TRUE, NULL, NULL, NULL);
+  ASSERT_TRUE (blk_ino == (int64_t)ino);
+
+  unlink (tmpfile);
+  return TEST_PASS;
+}
+
+/* Verify dynamic exemap merging reinforces used maps and decays/prunes dropped maps */
+static int
+test_dynamic_exemap_merge (void)
+{
+  memset (state, 0, sizeof (*state));
+  state->time = 100;
+  state->exes = g_hash_table_new_full (g_str_hash, g_str_equal, NULL, (GDestroyNotify)preload_exe_free);
+  state->bad_exes = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  state->maps = g_hash_table_new ((GHashFunc)preload_map_hash, (GEqualFunc)preload_map_equal);
+  state->maps_arr = g_ptr_array_new ();
+
+  preload_map_t *m_keep = preload_map_new ("/usr/lib/keep.so", 0, 4096);
+  preload_map_t *m_drop = preload_map_new ("/usr/lib/old_plugin.so", 0, 4096);
+  preload_map_t *m_new  = preload_map_new ("/usr/lib/new_plugin.so", 0, 8192);
+
+  preload_exe_t *exe = preload_exe_new ("/usr/bin/app", TRUE, NULL);
+  preload_exemap_new_from_exe (exe, m_keep);
+  preload_exemap_new_from_exe (exe, m_drop);
+  preload_state_register_exe (exe, FALSE);
+
+  /* Merge 8 refreshes containing only m_keep and m_new -> m_drop must decay and be pruned */
+  for (int i = 0; i < 8; i++) {
+    GPtrArray *fresh = g_ptr_array_new ();
+    g_ptr_array_add (fresh, preload_exemap_new (m_keep));
+    g_ptr_array_add (fresh, preload_exemap_new (m_new));
+    preload_exe_merge_exemaps (exe, fresh);
+    g_ptr_array_foreach (fresh, (GFunc)preload_exemap_free, NULL);
+    g_ptr_array_free (fresh, TRUE);
+  }
+
+  ASSERT_TRUE (exe->exemaps->len == 2);
+  ASSERT_TRUE (exe->size == 4096 + 8192);
+
+  g_hash_table_destroy (state->exes);
+  g_hash_table_destroy (state->bad_exes);
+  g_hash_table_destroy (state->maps);
+  g_ptr_array_free (state->maps_arr, TRUE);
+  memset (state, 0, sizeof (*state));
+  return TEST_PASS;
+}
+
+int
+test_readahead_run (void)
+{
+  int failed = 0;
+
+  struct { const char *name; int (*fn)(void); } tests[] = {
+    { "test_mincore_and_zero_redundant_readahead", test_mincore_and_zero_redundant_readahead },
+    { "test_resolve_disk_block",                   test_resolve_disk_block },
+    { "test_dynamic_exemap_merge",                 test_dynamic_exemap_merge },
+    { NULL, NULL }
+  };
+
+  for (int i = 0; tests[i].name != NULL; i++) {
+    fprintf (stderr, "  Running %s... ", tests[i].name);
+    if (tests[i].fn () == TEST_PASS) {
+      fprintf (stderr, "PASS\n");
+    } else {
+      failed++;
+    }
+  }
+
+  return failed;
+}

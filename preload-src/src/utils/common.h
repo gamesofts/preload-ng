@@ -1,11 +1,10 @@
 #ifndef PRELOAD_COMMON_H
 #define PRELOAD_COMMON_H
 
-
-
-/* TODO: make includes (in C files too) conditional */
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
@@ -14,16 +13,9 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
-
 #include <glib.h>
 
-
-
-
-
-
-
-#define FILELEN 512
-#define FILELENSTR "511"
+#define FILELEN 1024
+#define FILELENSTR "1023"
 
 #endif

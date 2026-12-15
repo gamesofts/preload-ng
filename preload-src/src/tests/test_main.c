@@ -74,6 +74,9 @@ extern int test_exe_run(void);
 extern int test_map_run(void);
 extern int test_model_utils_run(void);
 extern int test_time_utils_run(void);
+extern int test_adaptive_run(void);
+extern int test_readahead_run(void);
+extern int test_simulation_run(void);
 
 
 int main(int argc, char **argv)
@@ -84,7 +87,7 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
     
-    fprintf(stderr, "\n=== preload-ng Unit Tests ===\n\n");
+    fprintf(stderr, "\n=== preload-ng 2.0 Unit & Simulation Tests ===\n\n");
     
     /* Run test suites */
     fprintf(stderr, "[Exe Tests]\n");
@@ -107,6 +110,15 @@ int main(int argc, char **argv)
     
     fprintf(stderr, "\n[Time Utils Tests]\n");
     failed += test_time_utils_run();
+
+    fprintf(stderr, "\n[Adaptive Ensemble & Spare-RAM Tests]\n");
+    failed += test_adaptive_run();
+
+    fprintf(stderr, "\n[Readahead, Mincore & Disk Tests]\n");
+    failed += test_readahead_run();
+
+    fprintf(stderr, "\n[30-Day Long-Term Hit-Rate Simulation]\n");
+    failed += test_simulation_run();
     
     fprintf(stderr, "\n=== Test Summary ===\n");
     fprintf(stderr, "Failed: %d\n", failed);

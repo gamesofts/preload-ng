@@ -19,7 +19,7 @@
 
         preload-ng-bin = pkgs.stdenv.mkDerivation rec {
           pname = "preload-ng";
-          version = "0.6.8";
+          version = "2.0.0";
 
           src = ./bin;
 
@@ -44,7 +44,7 @@
 
           meta = with pkgs.lib; {
             description = "Makes applications run faster by prefetching binaries and shared objects";
-            homepage = "https://github.com/miguel-b-p/preload-ng";
+            homepage = "https://github.com/gamesofts/preload-ng";
             license = licenses.gpl2Only;
             platforms = platforms.linux;
             mainProgram = "preload";
@@ -54,7 +54,7 @@
 
         preload-ng-src = pkgs.stdenv.mkDerivation rec {
           pname = "preload-ng";
-          version = "0.6.8";
+          version = "2.0.0";
 
           src = ./preload-src;
 
@@ -76,8 +76,8 @@
           '';
 
           meta = with pkgs.lib; {
-            description = "Adaptive readahead daemon for Linux";
-            homepage = "https://github.com/miguel-b-p/preload-ng";
+            description = "Adaptive HDD & Spare-RAM readahead daemon for Linux";
+            homepage = "https://github.com/gamesofts/preload-ng";
             license = licenses.gpl2Only;
             platforms = platforms.linux;
             mainProgram = "preload";
@@ -87,7 +87,7 @@
       in
       {
         packages = {
-          default = preload-ng-bin;
+          default = preload-ng-src;
           inherit preload-ng-bin preload-ng-src;
         };
 
@@ -122,46 +122,32 @@
           configContent = ''
             [model]
 
-            # Quantum of time for preload (seconds)
             cycle = ${toString cfg.settings.cycle}
-
-            # Use correlation coefficient in prediction algorithm
             usecorrelation = ${lib.boolToString cfg.settings.useCorrelation}
-
-            # Minimum sum of the length of maps to track (bytes)
             minsize = ${toString cfg.settings.minSize}
-
-            # Memory usage percentages for prefetching
             memtotal = ${toString cfg.settings.memTotal}
             memfree = ${toString cfg.settings.memFree}
             memcached = ${toString cfg.settings.memCached}
             membuffers = ${toString cfg.settings.memBuffers}
+            memreserve = ${toString cfg.settings.memReserve}
+            maxcachepct = ${toString cfg.settings.maxCachePct}
+            halflifedays = ${toString cfg.settings.halfLifeDays}
 
             [system]
 
-            # Monitor running processes
             doscan = ${lib.boolToString cfg.settings.doScan}
-
-            # Make predictions and prefetch
             dopredict = ${lib.boolToString cfg.settings.doPredict}
-
-            # Auto-save period (seconds)
             autosave = ${toString cfg.settings.autoSave}
-
-            # Path prefixes for mapped files
             mapprefix = ${cfg.settings.mapPrefix}
-
-            # Path prefixes for executables
             exeprefix = ${cfg.settings.exePrefix}
-
-            # Prediction algorithm
             prediction_algorithm = ${cfg.settings.predictionAlgorithm}
-
-            # Number of parallel readahead processes
-            processes = ${toString cfg.settings.processes}
-
-            # I/O sorting strategy (0=none, 1=path, 2=inode, 3=block)
+            maxprocs = ${toString cfg.settings.processes}
             sortstrategy = ${toString cfg.settings.sortStrategy}
+            iobudget = ${toString cfg.settings.ioBudget}
+            iobusypct = ${toString cfg.settings.ioBusyPct}
+            trackopenfiles = ${lib.boolToString cfg.settings.trackOpenFiles}
+            usenetlink = ${lib.boolToString cfg.settings.useNetlink}
+            pauseonbattery = ${lib.boolToString cfg.settings.pauseOnBattery}
           '';
 
           # Create a wrapped package with the custom config in the same store path
@@ -184,14 +170,14 @@
 
             usePrecompiled = lib.mkOption {
               type = lib.types.bool;
-              default = true;
+              default = false;
               description = "Whether to use the precompiled binary (true) or compile from source (false).";
             };
 
             debug = lib.mkOption {
               type = lib.types.bool;
               default = false;
-              description = "Enable debug mode. Outputs every debug messages.";
+              description = "Enable debug mode. Outputs verbose debug messages.";
             };
 
             package = lib.mkOption {
@@ -203,44 +189,62 @@
             settings = {
               cycle = lib.mkOption {
                 type = lib.types.int;
-                default = 20;
+                default = 10;
                 description = "Quantum of time for preload in seconds. Use an even number.";
               };
 
               useCorrelation = lib.mkOption {
                 type = lib.types.bool;
                 default = true;
-                description = "Whether to use correlation coefficient in prediction algorithm.";
+                description = "Whether to use correlation coefficient in legacy Markov mode.";
               };
 
               minSize = lib.mkOption {
                 type = lib.types.int;
-                default = 2000000;
+                default = 524288;
                 description = "Minimum sum of the length of maps (in bytes) for preload to track.";
               };
 
               memTotal = lib.mkOption {
                 type = lib.types.int;
-                default = -10;
-                description = "Percentage of total memory to use for prefetching (-100 to 100).";
+                default = -15;
+                description = "Percentage of total memory to add/reserve (-100 to 100).";
               };
 
               memFree = lib.mkOption {
                 type = lib.types.int;
-                default = 50;
-                description = "Percentage of free memory to use for prefetching (-100 to 100).";
+                default = 80;
+                description = "Percentage of MemAvailable allowed for warm page cache (-100 to 100).";
               };
 
               memCached = lib.mkOption {
                 type = lib.types.int;
                 default = 0;
-                description = "Percentage of cached memory to use for prefetching (-100 to 100).";
+                description = "Legacy percentage of cached memory (-100 to 100).";
               };
 
               memBuffers = lib.mkOption {
                 type = lib.types.int;
-                default = 50;
-                description = "Percentage of buffer memory to use for prefetching (-100 to 100).";
+                default = 0;
+                description = "Legacy percentage of buffer memory (-100 to 100).";
+              };
+
+              memReserve = lib.mkOption {
+                type = lib.types.int;
+                default = 256;
+                description = "Hard minimum available RAM headroom to reserve (MB).";
+              };
+
+              maxCachePct = lib.mkOption {
+                type = lib.types.int;
+                default = 75;
+                description = "Maximum percentage of total RAM preload may aim to keep warm.";
+              };
+
+              halfLifeDays = lib.mkOption {
+                type = lib.types.int;
+                default = 14;
+                description = "Exponential aging half-life in days of active runtime.";
               };
 
               doScan = lib.mkOption {
@@ -257,44 +261,41 @@
 
               autoSave = lib.mkOption {
                 type = lib.types.int;
-                default = 3600;
+                default = 1800;
                 description = "Auto-save period in seconds.";
               };
 
               mapPrefix = lib.mkOption {
                 type = lib.types.str;
-                default = "/nix/store/;/run/current-system/;!/";
-                description = ''
-                  Path prefixes for mapped files. Items separated by semicolons.
-                  Prefix with ! to reject. Example: !/lib/modules;/
-                '';
+                default = "/nix/store/;/run/current-system/;/home/;!/";
+                description = "Path prefixes for mapped/opened files.";
               };
 
               exePrefix = lib.mkOption {
                 type = lib.types.str;
-                default = "/nix/store/;/run/current-system/;!/";
-                description = ''
-                  Path prefixes for executables. Same syntax as mapPrefix.
-                '';
+                default = "/nix/store/;/run/current-system/;/home/;!/";
+                description = "Path prefixes for executables.";
               };
 
               predictionAlgorithm = lib.mkOption {
                 type = lib.types.enum [
-                  "Markov"
+                  "Adaptive"
                   "VOMM"
+                  "Markov"
                 ];
-                default = "VOMM";
+                default = "Adaptive";
                 description = ''
-                  The prediction algorithm to use.
-                  "Markov" = Classic Markov chain prediction.
-                  "VOMM" = Variable Order Markov Model (experimental).
+                  Prediction algorithm:
+                  "Adaptive" = Multi-expert online Hedge ensemble (Recommended)
+                  "VOMM"     = Standalone bounded Suffix-Tree PPM-C
+                  "Markov"   = Legacy pairwise Markov chain
                 '';
               };
 
               processes = lib.mkOption {
                 type = lib.types.int;
-                default = 30;
-                description = "Maximum number of parallel readahead processes (0 = no parallel).";
+                default = 0;
+                description = "Parallel readahead workers (0 = auto: 1 sequential on HDD).";
               };
 
               sortStrategy = lib.mkOption {
@@ -305,13 +306,37 @@
                   3
                 ];
                 default = 3;
-                description = ''
-                  I/O sorting strategy:
-                  0 = SORT_NONE (useful for Flash memory)
-                  1 = SORT_PATH (useful for network filesystems)
-                  2 = SORT_INODE (less house-keeping I/O)
-                  3 = SORT_BLOCK (most sophisticated, best for most filesystems)
-                '';
+                description = "I/O sorting strategy: 0=none, 1=path, 2=inode, 3=block (FIEMAP).";
+              };
+
+              ioBudget = lib.mkOption {
+                type = lib.types.int;
+                default = 32;
+                description = "Maximum MB of cold disk reads per cycle.";
+              };
+
+              ioBusyPct = lib.mkOption {
+                type = lib.types.int;
+                default = 25;
+                description = "Disk busy utilization % threshold above which preload yields.";
+              };
+
+              trackOpenFiles = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+                description = "Discover read-only regular asset files via /proc/<pid>/fd.";
+              };
+
+              useNetlink = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+                description = "Use Linux CN_IDX_PROC netlink exec events when permitted.";
+              };
+
+              pauseOnBattery = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+                description = "Pause background disk prefetch when running on battery power.";
               };
 
             };

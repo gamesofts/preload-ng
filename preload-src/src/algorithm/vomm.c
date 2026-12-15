@@ -1,6 +1,6 @@
-/* vomm.c - Variable Order Markov Model (Hybrid VOMM + DG) implementation
+/* vomm.c - Bounded Suffix-Tree Variable Order Markov Model (PPM-C with Aging)
  *
- * Copyright (C) 2025  Preload-NG Team
+ * Copyright (C) 2025-2026  Preload-NG Contributors
  *
  * This file is part of preload.
  */
@@ -9,607 +9,561 @@
 #include "vomm.h"
 #include "log.h"
 #include "conf.h"
-#include "prophet.h"
 #include "state.h"
 #include "exe.h"
 
 #include <math.h>
-#include "state_io.h" /* For string writing macros if needed, or we just write raw strings */
 
+/* Maximum context depth (order 4 captures workflows like A -> B -> C -> D) */
+#define MAX_VOMM_DEPTH      4
+/* Hard ceiling on total tree nodes so RAM stays bounded over years of use */
+#define MAX_VOMM_NODES      8192
+/* Prune decayed edges below this weight */
+#define VOMM_MIN_WEIGHT     0.01
 
-/* VOMM Node representing a context in the prediction tree */
 struct _vomm_node_t {
-    preload_exe_t *exe;
-    GHashTable *children;       /* Transitions to next states (Key: exe path string, Value: vomm_node_t*)
-                                 * Hash table owns both keys and values; set destroy functions on creation */
-    int count;
-    struct _vomm_node_t *parent;
+  preload_exe_t *exe;
+  GHashTable *children;      /* Key: exe path string (owned), Value: vomm_node_t* (owned) */
+  double weight;             /* Exponentially decayed occurrence/transition count */
+  int depth;                 /* 0 = root, 1..MAX_VOMM_DEPTH */
+  struct _vomm_node_t *parent;
 };
 
-/* Global VOMM System State (opaque to external code) */
 struct _vomm_system_t {
-    vomm_node_t *root;               /* Root of the prediction tree */
-    vomm_node_t *current_context;    /* Pointer to the current node in the tree based on recent history */
-    GList *history;                 /* Recent execution history (for identifying context) - DO NOT MODIFY EXTERNALLY */
-    guint history_length;           /* Length of the history list (tracked for O(1) access) - DO NOT MODIFY EXTERNALLY */
+  vomm_node_t *root;
+  GPtrArray *history;        /* Ring/sliding window of recent preload_exe_t* (max MAX_VOMM_DEPTH) */
+  int node_count;            /* Total non-root nodes currently allocated */
 };
 
 static struct _vomm_system_t vomm_system = {0};
 
-/* Forward declaration */
-static void vomm_node_free(gpointer data);
+static void vomm_node_free (gpointer data);
 
-/* Helper: Create a new node */
-static vomm_node_t* vomm_node_new(preload_exe_t *exe, vomm_node_t *parent) {
-    vomm_node_t *node = g_malloc0(sizeof(vomm_node_t));
-    node->exe = exe;
-    node->children = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, vomm_node_free);
-    node->count = 0;
-    node->parent = parent;
-    return node;
-}
-
-/* Ensure the edge parent -> exe exists and return the child node.
- * For root children, count is also the unigram launch frequency; for deeper
- * children, count is the transition frequency from parent context to exe. */
 static vomm_node_t *
-vomm_ensure_child(vomm_node_t *parent, preload_exe_t *exe)
+vomm_node_new (preload_exe_t *exe, vomm_node_t *parent, int depth)
 {
-    vomm_node_t *node;
-
-    if (!parent || !exe || !exe->path) {
-        return NULL;
-    }
-
-    node = g_hash_table_lookup(parent->children, exe->path);
-    if (!node) {
-        node = vomm_node_new(exe, parent);
-        g_hash_table_insert(parent->children, g_strdup(exe->path), node);
-    }
-
-    return node;
+  vomm_node_t *node = g_malloc0 (sizeof (vomm_node_t));
+  node->exe = exe;
+  node->children = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, vomm_node_free);
+  node->weight = 0.0;
+  node->depth = depth;
+  node->parent = parent;
+  if (parent != NULL)
+    vomm_system.node_count++;
+  return node;
 }
 
-/* Helper: Free a node recursively */
-static void vomm_node_free(gpointer data) {
-    vomm_node_t *node = (vomm_node_t*)data;
-    if (!node) return;
-    g_hash_table_destroy(node->children);
-    g_free(node);
-}
-
-/* Remove all VOMM nodes that hold an exe pointer about to be freed.
- * Nodes own subtrees, so deleting a matching child also removes its descendants. */
 static void
-vomm_remove_exe_from_node(vomm_node_t *node, preload_exe_t *exe)
+vomm_node_free (gpointer data)
 {
-    GHashTableIter iter;
-    gpointer key, value;
-
-    if (!node || !node->children || !exe) return;
-
-    g_hash_table_iter_init(&iter, node->children);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        vomm_node_t *child = (vomm_node_t*)value;
-
-        if (child->exe == exe) {
-            g_hash_table_iter_remove(&iter);
-        } else {
-            vomm_remove_exe_from_node(child, exe);
-        }
-    }
+  vomm_node_t *node = (vomm_node_t *)data;
+  if (!node) return;
+  if (node->children)
+    g_hash_table_destroy (node->children);
+  if (node->parent != NULL && vomm_system.node_count > 0)
+    vomm_system.node_count--;
+  g_free (node);
 }
 
-gboolean vomm_init(void) {
-    g_debug("[VOMM] Initializing Algorithm...");
-    /* Root represents the empty context */
-    vomm_system.root = vomm_node_new(NULL, NULL);
-    vomm_system.current_context = vomm_system.root;
-    vomm_system.history = NULL;
-    vomm_system.history_length = 0;
-    return TRUE;
-}
-
-gboolean vomm_is_initialized(void) {
-    return vomm_system.root != NULL;
-}
-
-gboolean vomm_has_model(void) {
-    GHashTableIter iter;
-    gpointer key, value;
-
-    if (!vomm_system.root || !vomm_system.root->children) {
-        return FALSE;
-    }
-
-    /* A root child count is useful on its own: some applications are frequent
-     * even when they are not strongly correlated with other launches. */
-    g_hash_table_iter_init(&iter, vomm_system.root->children);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        vomm_node_t *child = (vomm_node_t*)value;
-        if (child->count > 0 ||
-            (child->children && g_hash_table_size(child->children) > 0)) {
-            return TRUE;
-        }
-    }
-
-    return FALSE;
-}
-
-/* VOMM stores borrowed preload_exe_t pointers; stale executables must be
- * removed before the state layer frees them. */
-void vomm_forget_exe(preload_exe_t *exe) {
-    GList *link;
-
-    if (!exe) return;
-
-    link = vomm_system.history;
-    while (link) {
-        GList *next = link->next;
-        if (link->data == exe) {
-            vomm_system.history = g_list_delete_link(vomm_system.history, link);
-            if (vomm_system.history_length > 0) {
-                vomm_system.history_length--;
-            }
-        }
-        link = next;
-    }
-
-    if (vomm_system.root) {
-        vomm_remove_exe_from_node(vomm_system.root, exe);
-        vomm_system.current_context = vomm_system.root;
-    }
-}
-
-void vomm_cleanup(void) {
-    if (vomm_system.root) {
-        vomm_node_free(vomm_system.root);
-    }
-    g_list_free(vomm_system.history);
-    
-    /* Reset global state to avoid dangling pointers */
-    vomm_system.root = NULL;
-    vomm_system.history = NULL;
-    vomm_system.current_context = NULL;
-    vomm_system.history_length = 0;
-}
-
-/* 
- * Update mechanism:
- * In a full VOMM, we would store every sequence. For this hybrid version,
- * we update the tree by extending the current path.
- * We limit the depth to prevent infinite growth (e.g., max order 5).
- */
-#define MAX_VOMM_DEPTH 5
-
-void vomm_update(preload_exe_t *exe) {
-    if (!exe || !exe->path) return;
-    
-    /* VOMM might not be initialized yet during state load */
-    if (!vomm_system.root) return;
-    
-    g_debug("[VOMM] Update: %s", exe->path);
-
-    /* 1. Update Global History */
-    vomm_system.history = g_list_append(vomm_system.history, exe);
-    vomm_system.history_length++;
-    
-    if (vomm_system.history_length > MAX_VOMM_DEPTH) {
-        /* Prune oldest entry (head of the list) */
-        /* Use g_list_delete_link to remove the specific node without O(N) scan */
-        vomm_system.history = g_list_delete_link(vomm_system.history, vomm_system.history); 
-        vomm_system.history_length--;
-    }
-
-    /* 2. Update Tree Structure (Training) */
-    /* For simplicity in this hybrid model, we just follow the current context 
-       and add the new node if it doesn't exist, incrementing count. 
-       In a "pure" VOMM we'd insert all suffixes, but here we act more like a PST/PSA. */
-    
-    /* Reset to root if we are too deep or lost */
-    if (!vomm_system.current_context) {
-        vomm_system.current_context = vomm_system.root;
-    }
-
-    vomm_node_t *root_occurrence_node = vomm_ensure_child(vomm_system.root, exe);
-    if (!root_occurrence_node) return;
-    /* Preserve standalone popularity for apps that are frequent but not tied
-     * to a stable preceding application. */
-    root_occurrence_node->count++;
-
-    vomm_node_t *previous_context = vomm_system.current_context;
-    vomm_node_t *next_node = vomm_ensure_child(previous_context, exe);
-    if (!next_node) return;
-
-    if (next_node != root_occurrence_node) {
-        next_node->count++;
-    }
-    
-    /* Move context forward */
-    vomm_system.current_context = next_node;
-
-    /* 3. Global Bigram Update (Order 1) */
-    /* Also update Root -> [Exe] -> [NewExe] to capture global pair transitions */
-    if (vomm_system.history_length >= 2) {
-        GList *last_link = g_list_last(vomm_system.history);
-        /* last_link is current exe, last_link->prev is previous exe */
-        if (last_link && last_link->prev) {
-            preload_exe_t *prev_exe = (preload_exe_t *)last_link->prev->data;
-            
-            vomm_node_t *root_ctx = vomm_ensure_child(vomm_system.root, prev_exe);
-            vomm_node_t *bigram_target = vomm_ensure_child(root_ctx, exe);
-            if (!bigram_target) return;
-            /* When the active context is already root->prev_exe, the normal
-             * context update and the explicit bigram update refer to the same
-             * edge. Count it once so order-1 transitions are not inflated. */
-            if (bigram_target != next_node || root_ctx != previous_context) {
-                bigram_target->count++;
-            }
-            g_debug("[VOMM] Bigram updated: %s -> %s", prev_exe->path, exe->path);
-        }
-    }
-}
-
-/* PPM Prediction Logic */
-static void predict_ppm(vomm_node_t *node) {
-    GHashTableIter iter;
-    gpointer key, value;
-    int total_children_calls = 0;
-
-    g_hash_table_iter_init(&iter, node->children);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        vomm_node_t *child = (vomm_node_t*)value;
-        total_children_calls += child->count;
-    }
-
-    if (total_children_calls == 0) return;
-
-    /* Aggressive Prediction: Bid on all candidates based on probability */
-    /* No threshold check: User requested "preload anyway" */
-    
-    g_hash_table_iter_init(&iter, node->children);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        vomm_node_t *child = (vomm_node_t*)value;
-        
-        /* Skip executables that are already running - they're in memory */
-        if (!child->exe || exe_is_running(child->exe)) continue;
-        
-        double child_conf = (double)child->count / total_children_calls;
-        
-        /* Clamp child_conf to a safe range to avoid log(0) */
-        const double epsilon = 1e-9;
-        child_conf = fmax(epsilon, fmin(1.0 - epsilon, child_conf));
-        
-        /* lnprob stores log(P(not needed)); higher confidence should make the
-         * value more negative so the later ascending map sort prefers it. */
-        child->exe->lnprob += log(1.0 - child_conf);
-        g_debug("[VOMM] PPM Prediction: Bidding on %s (conf: %.4f)", child->exe->path, child_conf);
-    }
-}
-
-/* Fallback DG Prediction Logic */
-static void predict_dg_fallback(vomm_node_t *node) {
-     /* 
-      * Layer 2: Generalist Fallback
-      * Just look at the direct children of the current node (Transition Probability 1-order)
-      * This works as a Dependency Graph on the immediate previous state.
-      */
-    GHashTableIter iter;
-    gpointer key, value;
-
-    g_hash_table_iter_init(&iter, node->children);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        vomm_node_t *child = (vomm_node_t*)value;
-        
-        /* Skip executables that are already running */
-        if (!child->exe || exe_is_running(child->exe)) continue;
-        
-        if (child->count > 0) {
-             /* Fallback bids are intentionally weak: they should keep nearby
-              * candidates alive without overpowering context-specific PPM. */
-             const double weak_conf = 0.05;
-             double bid = log(1.0 - weak_conf);
-             child->exe->lnprob += bid;
-             g_debug("[VOMM] Fallback Prediction: Bidding on %s (lnprob += %f)", child->exe->path, bid);
-        }
-    }
-}
-
-static int
-add_global_count(GHashTable *counts, preload_exe_t *exe, int count)
+static vomm_node_t *
+vomm_ensure_child (vomm_node_t *parent, preload_exe_t *exe)
 {
-    int existing;
+  vomm_node_t *node;
 
-    if (!exe || count <= 0) {
-        return 0;
+  if (!parent || !exe || !exe->path)
+    return NULL;
+
+  node = g_hash_table_lookup (parent->children, exe->path);
+  if (!node) {
+    if (parent->depth >= MAX_VOMM_DEPTH)
+      return NULL;
+    if (vomm_system.node_count >= MAX_VOMM_NODES && parent->depth >= 2) {
+      /* Protect memory ceiling: allow root unigrams/bigrams, skip deep branch creation */
+      return NULL;
     }
+    node = vomm_node_new (exe, parent, parent->depth + 1);
+    g_hash_table_insert (parent->children, g_strdup (exe->path), node);
+  }
 
-    existing = GPOINTER_TO_INT(g_hash_table_lookup(counts, exe));
-    g_hash_table_insert(counts, exe, GINT_TO_POINTER(existing + count));
-    return count;
+  return node;
 }
 
-/* Global frequency-based prediction: bid on ALL known executables */
-static void predict_global_frequency(void) {
-    GHashTableIter ctx_iter, child_iter;
-    gpointer ctx_key, ctx_value, child_key, child_value;
-    GHashTable *counts;
-    int total_global_count = 0;
+static void
+vomm_remove_exe_from_node (vomm_node_t *node, preload_exe_t *exe)
+{
+  GHashTableIter iter;
+  gpointer key, value;
 
-    counts = g_hash_table_new(g_direct_hash, g_direct_equal);
+  if (!node || !node->children || !exe)
+    return;
 
-    /* First pass: aggregate standalone launch counts and transition evidence.
-     * The unigram path preserves apps that are frequent without a predecessor;
-     * transition counts keep the existing association-based fallback. */
-    g_hash_table_iter_init(&ctx_iter, vomm_system.root->children);
-    while (g_hash_table_iter_next(&ctx_iter, &ctx_key, &ctx_value)) {
-        vomm_node_t *ctx_node = (vomm_node_t*)ctx_value;
-
-        total_global_count += add_global_count(counts, ctx_node->exe, ctx_node->count);
-
-        g_hash_table_iter_init(&child_iter, ctx_node->children);
-        while (g_hash_table_iter_next(&child_iter, &child_key, &child_value)) {
-            vomm_node_t *child = (vomm_node_t*)child_value;
-            total_global_count += add_global_count(counts, child->exe, child->count);
-        }
-    }
-
-    if (total_global_count == 0) {
-        g_hash_table_destroy(counts);
-        return;
-    }
-
-    /* Second pass: bid once per executable based on aggregated frequency. */
-    g_hash_table_iter_init(&ctx_iter, counts);
-    while (g_hash_table_iter_next(&ctx_iter, &ctx_key, &ctx_value)) {
-        preload_exe_t *exe = (preload_exe_t*)ctx_key;
-        int count = GPOINTER_TO_INT(ctx_value);
-
-        if (!exe || exe_is_running(exe)) continue;
-
-        if (count > 0) {
-            /* Global frequency is deliberately weaker than context-specific
-             * prediction, but it must still carry standalone app popularity. */
-            double global_conf = (double)count / total_global_count;
-
-            global_conf = 0.1 + (global_conf * 0.4);
-            if (global_conf > 0.5) global_conf = 0.5;
-
-            exe->lnprob += log(1.0 - global_conf);
-            /* g_debug("VOMM Global: Bidding on %s with global_conf %.3f (count=%d)",
-                    exe->path, global_conf, count); */
-        }
-    }
-
-    g_hash_table_destroy(counts);
-}
-
-void vomm_predict(void) {
-    if (!vomm_system.root) {
-        g_debug("[VOMM] No root context for prediction");
-        return;
-    }
-    
-    /* Hybrid Prediction Strategy */
-    
-    /* 
-     * LAYER 1: Context-Specific Prediction (Order 1 Bigrams)
-     * 
-     * The root->children contains nodes for each "previous" executable.
-     * Each of those nodes has children representing "next" executables.
-     * This captures: "After running X, user often runs Y"
-     * 
-     * We look at ALL recent history items and predict from each.
-     */
-    
-    GList *hist_iter;
-    int predictions_made = 0;
-    
-    /* Iterate through recent history and predict from each context */
-    for (hist_iter = vomm_system.history; hist_iter != NULL; hist_iter = hist_iter->next) {
-        preload_exe_t *hist_exe = (preload_exe_t *)hist_iter->data;
-        if (!hist_exe || !hist_exe->path) continue;
-        
-        vomm_node_t *global_ctx = g_hash_table_lookup(vomm_system.root->children, hist_exe->path);
-        if (global_ctx && g_hash_table_size(global_ctx->children) > 0) {
-            g_debug("[VOMM] Predicting from history item: %s (has %d children)", 
-                    hist_exe->path, g_hash_table_size(global_ctx->children));
-            predict_ppm(global_ctx);
-            predictions_made++;
-        }
-    }
-    
-    /* Also try current_context if it has children (deep context prediction) */
-    if (vomm_system.current_context && 
-        vomm_system.current_context != vomm_system.root &&
-        g_hash_table_size(vomm_system.current_context->children) > 0) {
-        g_debug("[VOMM] Predicting from deep context (Order K)");
-        predict_ppm(vomm_system.current_context);
-        predict_dg_fallback(vomm_system.current_context);
-        predictions_made++;
-    }
-    
-    /*
-     * LAYER 2: Global Frequency Fallback
-     * 
-     * Bid on ALL known executables based on their total observed frequency.
-     * This ensures we preload commonly-used programs even if they're not
-     * direct children of the current context.
-     */
-    g_debug("[VOMM] Applying global frequency predictions");
-    predict_global_frequency();
-    
-    if (predictions_made == 0) {
-        g_debug("[VOMM] No context predictions - relying on global frequency only");
+  g_hash_table_iter_init (&iter, node->children);
+  while (g_hash_table_iter_next (&iter, &key, &value)) {
+    vomm_node_t *child = (vomm_node_t *)value;
+    if (child->exe == exe) {
+      g_hash_table_iter_remove (&iter);
     } else {
-        g_debug("[VOMM] Made predictions from %d contexts + global frequency", predictions_made);
+      vomm_remove_exe_from_node (child, exe);
     }
+  }
 }
 
-/* 
- * Hydrate VOMM model from legacy Markov state 
- * This allows VOMM to work immediately after restart by using the 
- * persistent markov weights as a seed for the VOMM tree.
- */
-void vomm_hydrate_from_state(void) {
-    if (!vomm_system.root) return;
-    
-    g_debug("[VOMM] Hydrating from legacy Markov state...");
-    int hydrated_count = 0;
-    
-    GHashTableIter iter;
-    gpointer key, value;
-    
-    /* Iterate over all known executables */
-    g_hash_table_iter_init(&iter, state->exes);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        preload_exe_t *exe = (preload_exe_t *)value;
-        if (!exe || !exe->markovs) continue;
-        
-        /* Iterate over all markovs involving this executable */
-        guint i;
-        for (i = 0; i < exe->markovs->len; i++) {
-            preload_markov_t *mk = g_ptr_array_index(exe->markovs, i);
-            
-            /* Determine the "other" executable in the pair */
-            preload_exe_t *other = (mk->a == exe) ? mk->b : mk->a;
-            if (!other) continue;
-            
-            /* 
-             * Check transition A -> B
-             * In legacy markov:
-             * state 1 = A running, no B
-             * state 3 = A running, B running (transition from 1->3 means B started while A was running)
-             */
-            
-            int count = 0;
-            preload_exe_t *src = NULL;
-            preload_exe_t *dst = NULL;
+gboolean
+vomm_init (void)
+{
+  if (vomm_system.root)
+    vomm_cleanup ();
 
-            /* Case 1: exe is A, other is B. We want A -> B (1 -> 3) */
-            if (mk->a == exe) {
-                 src = exe;
-                 dst = other;
-                 count = mk->weight[1][3];
-            } 
-            /* Case 2: exe is B, other is A. We want B -> A (2 -> 3) */
-            else {
-                 src = exe;
-                 dst = other;
-                 count = mk->weight[2][3];
-            }
-            
-            if (count > 0) {
-                 /* 
-                  * Add transition src -> dst to VOMM tree 
-                  * Root -> [src] -> [dst]
-                  */
-                 
-                 vomm_node_t *src_node = vomm_ensure_child(vomm_system.root, src);
-                 vomm_node_t *dst_node = vomm_ensure_child(src_node, dst);
-                 if (!dst_node) continue;
-                 
-                 /* Markov weights are cumulative and VOMM starts empty on this
-                  * path, so importing the observed transition count is safe. */
-                 dst_node->count += count;
-                 
-                 hydrated_count++;
-                 /* g_debug("VOMM: Hydrated %s -> %s (count=%d)", src->path, dst->path, count); */
-            }
-        }
+  g_debug ("[VOMM] Initializing bounded Suffix-Tree PPM-C model (max_depth=%d)", MAX_VOMM_DEPTH);
+  vomm_system.node_count = 0;
+  vomm_system.root = vomm_node_new (NULL, NULL, 0);
+  vomm_system.history = g_ptr_array_new ();
+  return TRUE;
+}
+
+gboolean
+vomm_is_initialized (void)
+{
+  return vomm_system.root != NULL;
+}
+
+gboolean
+vomm_has_model (void)
+{
+  GHashTableIter iter;
+  gpointer key, value;
+
+  if (!vomm_system.root || !vomm_system.root->children)
+    return FALSE;
+
+  g_hash_table_iter_init (&iter, vomm_system.root->children);
+  while (g_hash_table_iter_next (&iter, &key, &value)) {
+    vomm_node_t *child = (vomm_node_t *)value;
+    if (child->weight > 0.0 ||
+        (child->children && g_hash_table_size (child->children) > 0)) {
+      return TRUE;
     }
-    
-    g_debug("[VOMM] Hydration complete. Imported %d transitions.", hydrated_count);
+  }
+  return FALSE;
+}
+
+void
+vomm_forget_exe (preload_exe_t *exe)
+{
+  if (!exe)
+    return;
+
+  if (vomm_system.history) {
+    for (guint i = 0; i < vomm_system.history->len; ) {
+      if (g_ptr_array_index (vomm_system.history, i) == exe) {
+        g_ptr_array_remove_index (vomm_system.history, i);
+      } else {
+        i++;
+      }
+    }
+  }
+
+  if (vomm_system.root)
+    vomm_remove_exe_from_node (vomm_system.root, exe);
+}
+
+void
+vomm_cleanup (void)
+{
+  if (vomm_system.root) {
+    vomm_node_free (vomm_system.root);
+    vomm_system.root = NULL;
+  }
+  if (vomm_system.history) {
+    g_ptr_array_free (vomm_system.history, TRUE);
+    vomm_system.history = NULL;
+  }
+  vomm_system.node_count = 0;
+}
+
+static void
+vomm_decay_node (vomm_node_t *node, double factor)
+{
+  GHashTableIter iter;
+  gpointer key, value;
+
+  if (!node || !node->children)
+    return;
+
+  g_hash_table_iter_init (&iter, node->children);
+  while (g_hash_table_iter_next (&iter, &key, &value)) {
+    vomm_node_t *child = (vomm_node_t *)value;
+    child->weight *= factor;
+    vomm_decay_node (child, factor);
+
+    if (child->weight < VOMM_MIN_WEIGHT && g_hash_table_size (child->children) == 0) {
+      g_hash_table_iter_remove (&iter);
+    }
+  }
+}
+
+void
+vomm_apply_decay (double factor)
+{
+  if (!vomm_system.root || factor <= 0.0 || factor >= 1.0)
+    return;
+  vomm_decay_node (vomm_system.root, factor);
+}
+
+/*
+ * True Bounded Suffix-Tree Update:
+ * Given recent history [h_0, h_1, ..., h_{m-1}] and new launch `exe`:
+ *   - Order 0 (unigram): root -> exe
+ *   - Order 1 (bigram):  root -> h_{m-1} -> exe
+ *   - Order 2 (trigram): root -> h_{m-2} -> h_{m-1} -> exe
+ *   - ... up to Order (MAX_VOMM_DEPTH - 1)
+ *
+ * Every context of length 0..3 is cleanly updated without EVER growing past MAX_VOMM_DEPTH.
+ */
+void
+vomm_update (preload_exe_t *exe)
+{
+  guint hist_len;
+  guint max_ctx;
+
+  if (!exe || !exe->path || !vomm_system.root)
+    return;
+
+  g_debug ("[VOMM] Update: %s", exe->path);
+
+  /* 1. Unigram (Order 0): root -> exe */
+  vomm_node_t *uni = vomm_ensure_child (vomm_system.root, exe);
+  if (uni)
+    uni->weight += 1.0;
+
+  /* 2. Suffix transitions (Order 1 .. MAX_VOMM_DEPTH - 1) */
+  hist_len = vomm_system.history ? vomm_system.history->len : 0;
+  max_ctx = hist_len;
+  if (max_ctx > (guint)(MAX_VOMM_DEPTH - 1))
+    max_ctx = (guint)(MAX_VOMM_DEPTH - 1);
+
+  for (guint ctx_len = 1; ctx_len <= max_ctx; ctx_len++) {
+    vomm_node_t *cur = vomm_system.root;
+    guint start = hist_len - ctx_len;
+
+    for (guint i = start; i < hist_len && cur != NULL; i++) {
+      preload_exe_t *h_exe = g_ptr_array_index (vomm_system.history, i);
+      cur = vomm_ensure_child (cur, h_exe);
+    }
+
+    if (cur) {
+      vomm_node_t *target = vomm_ensure_child (cur, exe);
+      if (target)
+        target->weight += 1.0;
+    }
+  }
+
+  /* 3. Append exe to sliding history window */
+  if (!vomm_system.history)
+    vomm_system.history = g_ptr_array_new ();
+
+  g_ptr_array_add (vomm_system.history, exe);
+  while (vomm_system.history->len > MAX_VOMM_DEPTH)
+    g_ptr_array_remove_index (vomm_system.history, 0);
+}
+
+/* Look up context node for suffix history[start .. hist_len - 1] */
+static vomm_node_t *
+vomm_find_context (guint ctx_len)
+{
+  guint hist_len;
+  vomm_node_t *cur;
+
+  if (!vomm_system.root || !vomm_system.history)
+    return NULL;
+
+  hist_len = vomm_system.history->len;
+  if (ctx_len == 0)
+    return vomm_system.root;
+  if (ctx_len > hist_len)
+    return NULL;
+
+  cur = vomm_system.root;
+  for (guint i = hist_len - ctx_len; i < hist_len; i++) {
+    preload_exe_t *h_exe = g_ptr_array_index (vomm_system.history, i);
+    if (!h_exe || !h_exe->path)
+      return NULL;
+    cur = g_hash_table_lookup (cur->children, h_exe->path);
+    if (!cur)
+      return NULL;
+  }
+  return cur;
+}
+
+/*
+ * Calibrated PPM-C Escape-Blended Multi-Order Prediction:
+ *
+ * Starts from the longest available suffix context (up to order MAX_VOMM_DEPTH - 1)
+ * and backs off smoothly down to order 0 (unigram) using PPM-C escape probability:
+ *
+ *   escape(u) = distinct_children(u) / (total_weight(u) + distinct_children(u))
+ *   P(child | u) = weight(child) / (total_weight(u) + distinct_children(u))
+ *
+ * Non-running candidate probabilities are accumulated cleanly in [0, 1).
+ */
+void
+vomm_predict_calibrated (gboolean standalone_bid)
+{
+  GHashTable *probs;
+  GHashTableIter iter;
+  gpointer key, value;
+  double rem_mass = 1.0;
+  guint max_ctx;
+
+  if (!vomm_system.root)
+    return;
+
+  probs = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
+
+  max_ctx = vomm_system.history ? vomm_system.history->len : 0;
+  if (max_ctx > (guint)(MAX_VOMM_DEPTH - 1))
+    max_ctx = (guint)(MAX_VOMM_DEPTH - 1);
+
+  /* Back off from deepest matching context (order K) down to order 0 (unigram) */
+  for (int ctx_len = (int)max_ctx; ctx_len >= 0 && rem_mass > 1e-4; ctx_len--) {
+    vomm_node_t *ctx_node = vomm_find_context ((guint)ctx_len);
+    double total_w = 0.0;
+    int distinct = 0;
+
+    if (!ctx_node || !ctx_node->children)
+      continue;
+
+    g_hash_table_iter_init (&iter, ctx_node->children);
+    while (g_hash_table_iter_next (&iter, &key, &value)) {
+      vomm_node_t *child = (vomm_node_t *)value;
+      if (!child->exe || exe_is_running (child->exe) || child->weight <= 0.0)
+        continue;
+      total_w += child->weight;
+      distinct++;
+    }
+
+    if (distinct == 0 || total_w <= 0.0)
+      continue;
+
+    /* At order 0 (root unigram), distribute all remaining mass; at deeper orders,
+     * reserve PPM-C escape mass = distinct / (total_w + distinct) for shorter suffixes. */
+    double denom = (ctx_len > 0) ? (total_w + (double)distinct) : total_w;
+    double escape = (ctx_len > 0) ? ((double)distinct / denom) : 0.0;
+
+    g_hash_table_iter_init (&iter, ctx_node->children);
+    while (g_hash_table_iter_next (&iter, &key, &value)) {
+      vomm_node_t *child = (vomm_node_t *)value;
+      double contrib;
+      double *acc;
+
+      if (!child->exe || exe_is_running (child->exe) || child->weight <= 0.0)
+        continue;
+
+      contrib = rem_mass * (child->weight / denom);
+      acc = g_hash_table_lookup (probs, child->exe);
+      if (!acc) {
+        acc = g_new0 (double, 1);
+        g_hash_table_insert (probs, child->exe, acc);
+      }
+      *acc += contrib;
+    }
+
+    rem_mass *= escape;
+  }
+
+  /* Write calibrated probabilities to each candidate exe */
+  g_hash_table_iter_init (&iter, probs);
+  while (g_hash_table_iter_next (&iter, &key, &value)) {
+    preload_exe_t *exe = (preload_exe_t *)key;
+    double p = *(double *)value;
+
+    if (p > 0.99) p = 0.99;
+    if (p < 0.0)  p = 0.0;
+
+    exe->expert_probs[PRELOAD_EXPERT_VOMM] = p;
+    if (standalone_bid && p > 0.0) {
+      exe->predicted_prob = p;
+      exe->lnprob += log (1.0 - p);
+    }
+  }
+
+  g_hash_table_destroy (probs);
+}
+
+void
+vomm_predict (void)
+{
+  vomm_predict_calibrated (TRUE);
+}
+
+void
+vomm_hydrate_from_state (void)
+{
+  GHashTableIter iter;
+  gpointer key, value;
+  int hydrated_count = 0;
+
+  if (!vomm_system.root || !state->exes)
+    return;
+
+  g_debug ("[VOMM] Hydrating from legacy Markov state...");
+
+  g_hash_table_iter_init (&iter, state->exes);
+  while (g_hash_table_iter_next (&iter, &key, &value)) {
+    preload_exe_t *exe = (preload_exe_t *)value;
+    if (!exe)
+      continue;
+
+    if (exe->time > 0 || exe->launch_score > 0.0) {
+      vomm_node_t *uni = vomm_ensure_child (vomm_system.root, exe);
+      if (uni) {
+        double seed = (exe->launch_score > 0.0) ? exe->launch_score : 1.0;
+        uni->weight += seed;
+      }
+    }
+
+    if (!exe->markovs)
+      continue;
+
+    for (guint i = 0; i < exe->markovs->len; i++) {
+      preload_markov_t *mk = g_ptr_array_index (exe->markovs, i);
+      preload_exe_t *other = (mk->a == exe) ? mk->b : mk->a;
+      int count;
+
+      if (!other)
+        continue;
+
+      count = (mk->a == exe) ? mk->weight[1][3] : mk->weight[2][3];
+      if (count > 0) {
+        vomm_node_t *src_node = vomm_ensure_child (vomm_system.root, exe);
+        vomm_node_t *dst_node = vomm_ensure_child (src_node, other);
+        if (dst_node) {
+          dst_node->weight += (double)count;
+          hydrated_count++;
+        }
+      }
+    }
+  }
+
+  g_debug ("[VOMM] Hydration complete. Imported %d transitions.", hydrated_count);
 }
 
 /* --- Persistence Implementation --- */
 
-/* Node ID counter for export */
 static gint64 export_node_id_counter = 0;
 
-/* Helper to recursively write nodes */
-static void vomm_node_export_recursive(vomm_node_t *node, gint64 parent_id, VommNodeWriter writer, gpointer user_data) {
-    if (!node) return;
+static void
+vomm_node_export_recursive_int (vomm_node_t *node, gint64 parent_id, VommNodeWriter writer, gpointer user_data)
+{
+  if (!node) return;
 
-    /* Assign ID to this node */
-    gint64 current_id = ++export_node_id_counter;
+  gint64 current_id = (node == vomm_system.root) ? 0 : ++export_node_id_counter;
 
-    /* Write this node if it's not the root */
-    if (node != vomm_system.root) {
-        if (node->exe) {
-            writer(current_id, node->exe->seq, node->count, parent_id, user_data);
-        }
-    } else {
-        /* Root is ID 0 */
-        current_id = 0;
+  if (node != vomm_system.root && node->exe) {
+    int rounded = (int)llround (node->weight);
+    if (rounded <= 0 && node->weight > 0.0)
+      rounded = 1;
+    writer (current_id, node->exe->seq, rounded, parent_id, user_data);
+  }
+
+  if (node->children) {
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init (&iter, node->children);
+    while (g_hash_table_iter_next (&iter, &key, &value)) {
+      vomm_node_export_recursive_int ((vomm_node_t *)value, current_id, writer, user_data);
     }
-
-    /* Recurse children */
-    if (node->children) {
-        GHashTableIter iter;
-        gpointer key, value;
-        g_hash_table_iter_init(&iter, node->children);
-        while (g_hash_table_iter_next(&iter, &key, &value)) {
-            vomm_node_t *child = (vomm_node_t*)value;
-            vomm_node_export_recursive(child, current_id, writer, user_data);
-        }
-    }
+  }
 }
 
-void vomm_export_state(VommNodeWriter writer, gpointer user_data) {
-    g_debug("[VOMM] Exporting state...");
-    export_node_id_counter = 0;
-    /* Reset root ID to 0 logically */
-    vomm_node_export_recursive(vomm_system.root, -1, writer, user_data);
+static void
+vomm_node_export_recursive_weighted (vomm_node_t *node, gint64 parent_id, VommNodeWeightWriter writer, gpointer user_data)
+{
+  if (!node) return;
+
+  gint64 current_id = (node == vomm_system.root) ? 0 : ++export_node_id_counter;
+
+  if (node != vomm_system.root && node->exe) {
+    writer (current_id, node->exe->seq, node->weight, parent_id, user_data);
+  }
+
+  if (node->children) {
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init (&iter, node->children);
+    while (g_hash_table_iter_next (&iter, &key, &value)) {
+      vomm_node_export_recursive_weighted ((vomm_node_t *)value, current_id, writer, user_data);
+    }
+  }
 }
 
+void
+vomm_export_state (VommNodeWriter writer, gpointer user_data)
+{
+  if (!writer || !vomm_system.root) return;
+  export_node_id_counter = 0;
+  vomm_node_export_recursive_int (vomm_system.root, -1, writer, user_data);
+}
 
-/* Import state logic */
+void
+vomm_export_state_weighted (VommNodeWeightWriter writer, gpointer user_data)
+{
+  if (!writer || !vomm_system.root) return;
+  export_node_id_counter = 0;
+  vomm_node_export_recursive_weighted (vomm_system.root, -1, writer, user_data);
+}
+
 static GHashTable *import_node_map = NULL;
 
 static void
-vomm_import_remember_node(gint64 id, vomm_node_t *node)
+vomm_import_remember_node (gint64 id, vomm_node_t *node)
 {
-    /* State files use 64-bit node ids; store real gint64 keys so large
-     * persisted trees cannot collide through pointer-sized truncation. */
-    gint64 *key = g_new(gint64, 1);
-    *key = id;
-    g_hash_table_insert(import_node_map, key, node);
+  gint64 *key = g_new (gint64, 1);
+  *key = id;
+  g_hash_table_insert (import_node_map, key, node);
 }
 
-void vomm_import_node(gint64 id, preload_exe_t *exe, int count, gint64 parent_id) {
-    /* State import may be called before the runtime path initializes VOMM. */
-    if (!vomm_system.root) vomm_init();
+void
+vomm_import_node_weighted (gint64 id, preload_exe_t *exe, double weight, gint64 parent_id)
+{
+  if (!vomm_system.root)
+    vomm_init ();
 
-    if (import_node_map == NULL) {
-        import_node_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
-        /* Add root as ID 0 */
-        vomm_import_remember_node(0, vomm_system.root);
-    }
+  if (import_node_map == NULL) {
+    import_node_map = g_hash_table_new_full (g_int64_hash, g_int64_equal, g_free, NULL);
+    vomm_import_remember_node (0, vomm_system.root);
+  }
 
-    vomm_node_t *parent_node = g_hash_table_lookup(import_node_map, &parent_id);
-    if (!parent_node) {
-        g_warning("[VOMM] Orphan node id=%" G_GINT64_FORMAT ", parent=%" G_GINT64_FORMAT " not found. Skipping.", id, parent_id);
-        return;
-    }
+  vomm_node_t *parent_node = g_hash_table_lookup (import_node_map, &parent_id);
+  if (!parent_node) {
+    g_warning ("[VOMM] Orphan node id=%" G_GINT64_FORMAT ", parent=%" G_GINT64_FORMAT " not found. Skipping.",
+               id, parent_id);
+    return;
+  }
 
-    if (!exe) {
-        g_warning("[VOMM] Node id=%" G_GINT64_FORMAT " has no exe. Skipping.", id);
-        return;
-    }
+  if (!exe) {
+    g_warning ("[VOMM] Node id=%" G_GINT64_FORMAT " has no exe. Skipping.", id);
+    return;
+  }
 
-    vomm_node_t *node = vomm_ensure_child(parent_node, exe);
-    if (!node) return;
-    node->count = count;
-
-    /* Remember this node for future children */
-    vomm_import_remember_node(id, node);
+  vomm_node_t *node = vomm_ensure_child (parent_node, exe);
+  if (!node)
+    return;
+  node->weight = weight;
+  vomm_import_remember_node (id, node);
 }
 
-void vomm_import_done(void) {
-    if (import_node_map) {
-        g_hash_table_destroy(import_node_map);
-        import_node_map = NULL;
-    }
-    g_debug("[VOMM] Import complete.");
+void
+vomm_import_node (gint64 id, preload_exe_t *exe, int count, gint64 parent_id)
+{
+  vomm_import_node_weighted (id, exe, (double)count, parent_id);
+}
+
+void
+vomm_import_done (void)
+{
+  if (import_node_map) {
+    g_hash_table_destroy (import_node_map);
+    import_node_map = NULL;
+  }
 }

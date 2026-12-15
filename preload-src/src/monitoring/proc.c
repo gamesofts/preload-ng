@@ -1,24 +1,10 @@
-/* proc.c - preload process listing routines
+/* proc.c - Process, memory, map, and read-only asset discovery routines
  *
  * Copyright (C) 2005  Behdad Esfahbod
- * Copyright (C) 2004  Soeren Sandmann (sandmann@daimi.au.dk)
+ * Copyright (C) 2004  Soeren Sandmann
+ * Copyright (C) 2024-2026  Preload-NG Contributors
  *
  * This file is part of preload.
- * 
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
- * MA  02110-1301  USA
  */
 
 #include "common.h"
@@ -29,139 +15,290 @@
 
 #include <dirent.h>
 
-/* now here is the nasty stuff:  ideally we want to ignore/get-rid-of
- * deleted binaries and maps, BUT, preLINK, renames and later deletes
- * them all the time, to replace them with (supposedly better) prelinked
- * ones.  if we go by ignoring deleted files, we end up losing all precious
- * information we have gathered.  can't afford that.  what we do is to
- * consider the renamed file as the original file.  in other words, when
- * prelink renames /bin/bash to /bin/bash.#prelink#.12345, we will behave
- * just like it was still /bin/bash.  that almost solves the problem.
- * fortunately prelink does not change map offset/length, only fills in
- * the linking addresses.
- */
+/* Max single mapping size to track (256 MB) to avoid sparse virtual reservations */
+#define MAX_SINGLE_MAP_BYTES     (256UL * 1024UL * 1024UL)
+/* Bounds for read-only asset files discovered via /proc/<pid>/fd */
+#define OPEN_FILE_MIN_BYTES      (16UL * 1024UL)
+#define OPEN_FILE_MAX_BYTES      (32UL * 1024UL * 1024UL)
+#define OPEN_FILE_MAX_FDS_SCAN   128
 
-static gboolean
-sanitize_file (char *file)
+gboolean
+proc_sanitize_file (char *file)
 {
   char *p;
 
-  if (*file != '/') /* not a file-backed object */
+  if (!file || *file != '/')
     return FALSE;
 
-  /* get rid of prelink foo and accept it */
+  /* Preserve prelinked original path */
   p = strstr (file, ".#prelink#.");
   if (p) {
     *p = '\0';
     return TRUE;
   }
 
-  /* and (non-prelinked) deleted files */
-  if (strstr (file, "(deleted)"))
+  /* Ignore deleted files and memfd/anon paths */
+  if (strstr (file, "(deleted)") || strncmp (file, "/memfd:", 7) == 0)
     return FALSE;
 
   return TRUE;
 }
 
-static gboolean
-accept_file (char *file, char * const *prefix)
+gboolean
+proc_accept_file (const char *file, char * const *prefix)
 {
-  if (prefix)
+  if (!file)
+    return FALSE;
+
+  if (prefix) {
     for (; *prefix; prefix++) {
       const char *p = *prefix;
       gboolean accept;
       if (*p == '!') {
-	p++;
-	accept = FALSE;
+        p++;
+        accept = FALSE;
       } else {
-	accept = TRUE;
+        accept = TRUE;
       }
       if (!strncmp (file, p, strlen (p)))
-	return accept;
+        return accept;
     }
+  }
 
-  /* accept if no match */
   return TRUE;
+}
+
+/* Reject transient, streaming media, or volatile database files from fd scanning */
+static gboolean
+is_excluded_open_asset (const char *path)
+{
+  static const char *const bad_exts[] = {
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv",
+    ".mp3", ".flac", ".ogg", ".wav", ".iso", ".img", ".vdi", ".qcow2",
+    ".log", ".tmp", ".temp", ".lock", ".pid", ".swp",
+    ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+    NULL
+  };
+  size_t len;
+
+  if (!path)
+    return TRUE;
+
+  if (strstr (path, "/.cache/Trash/") || strstr (path, "/Trash/"))
+    return TRUE;
+
+  len = strlen (path);
+  for (int i = 0; bad_exts[i] != NULL; i++) {
+    size_t elen = strlen (bad_exts[i]);
+    if (len > elen && g_ascii_strcasecmp (path + len - elen, bad_exts[i]) == 0)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+/* Helper to insert or deduplicate a map into maps table and exemaps array */
+static void
+register_map_entry (const char *file,
+                    size_t offset,
+                    size_t length,
+                    gboolean is_open_file,
+                    GHashTable *maps,
+                    GPtrArray **exemaps)
+{
+  gpointer orig_map;
+  gpointer value;
+  preload_map_t *map;
+  gboolean map_is_new = FALSE;
+
+  map = preload_map_new (file, offset, length);
+  if (!map)
+    return;
+  map->is_open_file = is_open_file;
+
+  if (maps) {
+    if (g_hash_table_lookup_extended (maps, map, &orig_map, &value)) {
+      preload_map_free (map);
+      map = (preload_map_t *)orig_map;
+    } else {
+      map_is_new = TRUE;
+    }
+  } else {
+    map_is_new = TRUE;
+  }
+
+  if (exemaps) {
+    preload_exemap_t *exemap = preload_exemap_new (map);
+    g_ptr_array_add (*exemaps, exemap);
+  } else if (map_is_new) {
+    preload_map_free (map);
+  }
 }
 
 size_t
 proc_get_maps (pid_t pid, GHashTable *maps, GPtrArray **exemaps)
 {
-  char name[32] = {0};
+  char name[64] = {0};
   FILE *in;
   size_t size = 0;
-  char buffer[1024] = {0};
+  char buffer[2048] = {0};
 
   if (exemaps)
     *exemaps = g_ptr_array_new ();
-  
+
   g_snprintf (name, sizeof (name), "/proc/%d/maps", pid);
   in = fopen (name, "r");
   if (!in)
-    {
-      /* this may fail for a variety of reason.  process terminated
-       * for example, or permission denied. */
-      return 0;
+    return 0;
+
+  while (fgets (buffer, sizeof (buffer) - 1, in)) {
+    char file[FILELEN] = {0};
+    char perms[16] = {0};
+    unsigned long start = 0, end = 0, offset = 0;
+    size_t length;
+    int count;
+
+    count = sscanf (buffer, "%lx-%lx %15s %lx %*x:%*x %*u %" FILELENSTR "[^\n]",
+                    &start, &end, perms, &offset, file);
+
+    if (count != 5)
+      continue;
+
+    /* Trim leading spaces left by %[^\n] */
+    char *fpath = file;
+    while (*fpath == ' ' || *fpath == '\t')
+      fpath++;
+
+    /* Only readable mappings (skip guard pages '---p') */
+    if (perms[0] != 'r')
+      continue;
+
+    if (!proc_sanitize_file (fpath) || !proc_accept_file (fpath, conf->system.mapprefix))
+      continue;
+
+    if (end <= start)
+      continue;
+    length = (size_t)(end - start);
+    if (length == 0 || length > MAX_SINGLE_MAP_BYTES)
+      continue;
+
+    size += length;
+
+    if (maps || exemaps) {
+      register_map_entry (fpath, (size_t)offset, length, FALSE, maps, exemaps);
     }
-  
-  while (fgets (buffer, sizeof (buffer) - 1, in))
-    {
-      char file[FILELEN] = {0};
-      long start = 0, end = 0, offset = 0, length = 0;
-      int count;
-
-      count = sscanf (buffer, "%lx-%lx %*15s %lx %*x:%*x %*u %"FILELENSTR"s",
-		      &start, &end, &offset, file);
-
-      if (count != 4 || !sanitize_file (file) || !accept_file (file, conf->system.mapprefix))
-        continue;
-
-      length = end - start;
-      size += length;
-
-      if (maps || exemaps) {
-	gpointer orig_map;
-	preload_map_t *map;
-	gpointer value;
-	gboolean map_is_new = FALSE;  /* Track if we own this map */
-
-	map = preload_map_new (file, offset, length);
-
-	if (maps) {
-	  if (g_hash_table_lookup_extended (maps, map, &orig_map, &value)) {
-	    preload_map_free (map);
-	    map = (preload_map_t *)orig_map;
-	  } else {
-	    map_is_new = TRUE;  /* We created a new map that wasn't in the table */
-	  }
-	} else {
-	  map_is_new = TRUE;  /* No maps table, we own this map */
-	}
-	  
-	if (exemaps) {
-	  preload_exemap_t *exemap;
-	  exemap = preload_exemap_new (map);  /* This takes a ref */
-	  g_ptr_array_add (*exemaps, exemap);
-	  /* exemap now owns the reference, so we're done with it */
-	} else if (map_is_new) {
-	  /* No exemaps and map is new (not from maps table) - we need to free it
-	   * to avoid memory leak. This happens when maps != NULL but lookup fails
-	   * and exemaps == NULL. */
-	  preload_map_free (map);
-	}
-      }
-    }
+  }
 
   fclose (in);
 
+  if (size > 0 && conf->system.trackopenfiles && exemaps) {
+    size += proc_get_open_files (pid, maps, *exemaps, 64UL * 1024UL * 1024UL);
+  }
+
   return size;
+}
+
+/* Check /proc/<pid>/fdinfo/<fd> flags to verify the fd was opened read-only (O_RDONLY). */
+static gboolean
+fd_is_readonly (pid_t pid, const char *fd_name)
+{
+  char info_path[96];
+  char buf[256];
+  int fd;
+  ssize_t n;
+  const char *p;
+
+  g_snprintf (info_path, sizeof (info_path), "/proc/%d/fdinfo/%s", pid, fd_name);
+  fd = open (info_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return FALSE;
+  n = read (fd, buf, sizeof (buf) - 1);
+  close (fd);
+  if (n <= 0)
+    return FALSE;
+  buf[n] = '\0';
+
+  p = strstr (buf, "flags:");
+  if (!p)
+    return FALSE;
+
+  unsigned long flags = strtoul (p + 6, NULL, 8);
+  return (flags & O_ACCMODE) == O_RDONLY;
+}
+
+size_t
+proc_get_open_files (pid_t pid, GHashTable *maps, GPtrArray *exemaps, size_t max_total_bytes)
+{
+  char dir_path[64];
+  DIR *dir;
+  struct dirent *ent;
+  GHashTable *seen_paths;
+  size_t added_bytes = 0;
+  int scanned = 0;
+
+  if (!exemaps || max_total_bytes == 0)
+    return 0;
+
+  g_snprintf (dir_path, sizeof (dir_path), "/proc/%d/fd", pid);
+  dir = opendir (dir_path);
+  if (!dir)
+    return 0;
+
+  /* Track paths already mapped so we don't duplicate full-file entries */
+  seen_paths = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  for (guint i = 0; i < exemaps->len; i++) {
+    preload_exemap_t *em = g_ptr_array_index (exemaps, i);
+    if (em && em->map && em->map->path)
+      g_hash_table_add (seen_paths, g_strdup (em->map->path));
+  }
+
+  while ((ent = readdir (dir)) != NULL && scanned < OPEN_FILE_MAX_FDS_SCAN && added_bytes < max_total_bytes) {
+    char link_path[96];
+    char target[FILELEN] = {0};
+    ssize_t len;
+    struct stat st;
+
+    if (ent->d_name[0] == '.')
+      continue;
+    scanned++;
+
+    g_snprintf (link_path, sizeof (link_path), "/proc/%d/fd/%s", pid, ent->d_name);
+    len = readlink (link_path, target, sizeof (target) - 1);
+    if (len <= 0 || len >= (ssize_t)(sizeof (target) - 1))
+      continue;
+    target[len] = '\0';
+
+    if (!proc_sanitize_file (target) ||
+        !proc_accept_file (target, conf->system.mapprefix) ||
+        is_excluded_open_asset (target) ||
+        g_hash_table_contains (seen_paths, target))
+      continue;
+
+    if (!fd_is_readonly (pid, ent->d_name))
+      continue;
+
+    if (stat (target, &st) != 0 || !S_ISREG (st.st_mode))
+      continue;
+
+    if ((size_t)st.st_size < OPEN_FILE_MIN_BYTES || (size_t)st.st_size > OPEN_FILE_MAX_BYTES)
+      continue;
+
+    if (added_bytes + (size_t)st.st_size > max_total_bytes)
+      continue;
+
+    register_map_entry (target, 0, (size_t)st.st_size, TRUE, maps, &exemaps);
+    g_hash_table_add (seen_paths, g_strdup (target));
+    added_bytes += (size_t)st.st_size;
+  }
+
+  closedir (dir);
+  g_hash_table_destroy (seen_paths);
+  return added_bytes;
 }
 
 static gboolean
 parse_pid (const char *s, pid_t *pid)
 {
-  /* /proc contains non-PID entries too; parse strictly so malformed names do
-   * not silently become pid 0 through atoi(). */
   char *end = NULL;
   long value;
 
@@ -188,112 +325,122 @@ proc_foreach (GHFunc func, gpointer user_data)
   if (!proc)
     g_error ("failed opening /proc: %s", strerror (errno));
 
-  while ((entry = readdir (proc)))
-  {
-      if (entry->d_name)
-      {
-	  pid_t pid;
-	  char name[32] = {0};
-	  char exe_buffer[FILELEN] = {0};
-	  int len;
+  while ((entry = readdir (proc))) {
+    if (entry->d_name) {
+      pid_t pid;
+      char name[64] = {0};
+      char exe_buffer[FILELEN] = {0};
+      ssize_t len;
 
-	  if (!parse_pid (entry->d_name, &pid))
-	    continue;
+      if (!parse_pid (entry->d_name, &pid))
+        continue;
 
-	  if (pid == selfpid)
-	    continue;
+      if (pid == selfpid)
+        continue;
 
-	  g_snprintf (name, sizeof (name) - 1, "/proc/%s/exe", entry->d_name);
+      g_snprintf (name, sizeof (name), "/proc/%s/exe", entry->d_name);
+      len = readlink (name, exe_buffer, sizeof (exe_buffer) - 1);
+      if (len <= 0 || len >= (ssize_t)(sizeof (exe_buffer) - 1))
+        continue;
+      exe_buffer[len] = '\0';
 
-	  len = readlink (name, exe_buffer, sizeof (exe_buffer));
+      if (!proc_sanitize_file (exe_buffer) || !proc_accept_file (exe_buffer, conf->system.exeprefix))
+        continue;
 
-	  if (len <= 0 /* error occured */
-	      || len == sizeof (exe_buffer) /* name didn't fit completely */)
-	    continue;
-
-	  exe_buffer[len] = '\0';
-
-	  if (!sanitize_file (exe_buffer) || !accept_file (exe_buffer, conf->system.exeprefix))
-	    continue;
-
-	  func (GUINT_TO_POINTER (pid), exe_buffer, user_data);
-      }
+      func (GUINT_TO_POINTER (pid), exe_buffer, user_data);
+    }
   }
-  
+
   closedir (proc);
 }
 
+#define read_proc_file(filename, buf) G_STMT_START { \
+  int _fd; ssize_t _len = 0; \
+  if ((_fd = open (filename, O_RDONLY | O_CLOEXEC)) != -1) { \
+    if ((_len = read (_fd, buf, sizeof (buf) - 1)) < 0) _len = 0; \
+    close (_fd); \
+  } \
+  buf[_len] = '\0'; \
+} G_STMT_END
 
+#define read_tag64(buf, tag, v) G_STMT_START { \
+  const char *_b = strstr (buf, tag " "); \
+  if (_b) { \
+    long long _tmp = 0; \
+    if (sscanf (_b, tag " %lld", &_tmp) == 1) (v) = (int64_t)_tmp; \
+  } \
+} G_STMT_END
 
-
-#define open_file(filename) G_STMT_START {			\
-	  int fd, len;						\
-	  len = 0;						\
-	  if ((fd = open(filename, O_RDONLY)) != -1) {		\
-	    if ((len = read(fd, buf, sizeof (buf) - 1)) < 0)	\
-	      len = 0;						\
-	    close (fd);						\
-	  }							\
-	  buf[len] = '\0';					\
-	} G_STMT_END
-
-#define read_tag(tag, v) G_STMT_START {				\
-	  const char *b;					\
-	  b = strstr(buf, tag" ");				\
-	  if (b) sscanf(b, tag" %d", &(v));			\
-	} G_STMT_END
-
-#define read_tag2(tag, v1, v2) G_STMT_START {			\
-	  const char *b;					\
-	  b = strstr(buf, tag" ");				\
-	  if (b) sscanf(b, tag" %d %d", &(v1), &(v2));		\
-	} G_STMT_END
+#define read_tag64_2(buf, tag, v1, v2) G_STMT_START { \
+  const char *_b = strstr (buf, tag " "); \
+  if (_b) { \
+    long long _t1 = 0, _t2 = 0; \
+    if (sscanf (_b, tag " %lld %lld", &_t1, &_t2) == 2) { \
+      (v1) = (int64_t)_t1; (v2) = (int64_t)_t2; \
+    } \
+  } \
+} G_STMT_END
 
 void
 proc_get_memstat (preload_memory_t *mem)
 {
-  static int pagesize = 0;
-  char buf[4096] = {0};
+  static long pagesize = 0;
+  char buf[8192] = {0};
 
   memset (mem, 0, sizeof (*mem));
+  mem->mem_psi_some10 = -1.0;
 
   if (!pagesize)
-    pagesize = getpagesize ();
- 
-  open_file ("/proc/meminfo");
-  read_tag ("MemTotal:", mem->total);
-  read_tag ("MemFree:", mem->free);
-  read_tag ("MemAvailable:", mem->available);
-  read_tag ("Buffers:", mem->buffers);
-  read_tag ("Cached:", mem->cached);
-  
-  /* LRU list breakdown - available since Linux 2.6.28 */
-  read_tag ("Active:", mem->active);
-  read_tag ("Inactive:", mem->inactive);
-  read_tag ("Active(anon):", mem->active_anon);
-  read_tag ("Inactive(anon):", mem->inactive_anon);
-  read_tag ("Active(file):", mem->active_file);
-  read_tag ("Inactive(file):", mem->inactive_file);
+    pagesize = sysconf (_SC_PAGESIZE);
+  if (pagesize <= 0)
+    pagesize = 4096;
 
-  open_file ("/proc/vmstat");
-  read_tag ("pgpgin", mem->pagein);
-  read_tag ("pgpgout", mem->pageout);
+  read_proc_file ("/proc/meminfo", buf);
+  read_tag64 (buf, "MemTotal:", mem->total);
+  read_tag64 (buf, "MemFree:", mem->free);
+  read_tag64 (buf, "MemAvailable:", mem->available);
+  read_tag64 (buf, "Buffers:", mem->buffers);
+  read_tag64 (buf, "Cached:", mem->cached);
+  read_tag64 (buf, "SReclaimable:", mem->sreclaimable);
+  read_tag64 (buf, "Dirty:", mem->dirty);
+  read_tag64 (buf, "Writeback:", mem->writeback);
+  read_tag64 (buf, "SwapTotal:", mem->swap_total);
+  read_tag64 (buf, "SwapFree:", mem->swap_free);
+  read_tag64 (buf, "Active:", mem->active);
+  read_tag64 (buf, "Inactive:", mem->inactive);
+  read_tag64 (buf, "Active(anon):", mem->active_anon);
+  read_tag64 (buf, "Inactive(anon):", mem->inactive_anon);
+  read_tag64 (buf, "Active(file):", mem->active_file);
+  read_tag64 (buf, "Inactive(file):", mem->inactive_file);
+
+  read_proc_file ("/proc/vmstat", buf);
+  read_tag64 (buf, "pgpgin", mem->pagein);
+  read_tag64 (buf, "pgpgout", mem->pageout);
 
   if (!mem->pagein) {
-    open_file ("/proc/stat");
-    read_tag2 ("page", mem->pagein, mem->pageout);
+    read_proc_file ("/proc/stat", buf);
+    read_tag64_2 (buf, "page", mem->pagein, mem->pageout);
   }
 
-  mem->pagein *= pagesize / 1024;
-  mem->pageout *= pagesize / 1024;
+  mem->pagein *= (int64_t)(pagesize / 1024);
+  mem->pageout *= (int64_t)(pagesize / 1024);
+
+  /* Optional Linux 4.20+ Memory Pressure Stall Information (PSI) */
+  read_proc_file ("/proc/pressure/memory", buf);
+  if (buf[0]) {
+    const char *p = strstr (buf, "some ");
+    if (p) {
+      const char *avg = strstr (p, "avg10=");
+      if (avg)
+        mem->mem_psi_some10 = strtod (avg + 6, NULL);
+    }
+  }
 
   /* Fallback for MemAvailable (pre Linux 3.14) */
   if (!mem->available && mem->free) {
-    /* Approximate: free + (cached - min cache) + (buffers portion) 
-     * This is a rough estimate; kernel's calculation is more complex */
     mem->available = mem->free + (mem->cached * 80 / 100) + (mem->buffers * 75 / 100);
   }
 
-  if (!mem->total || !mem->pagein)
+  if (!mem->total)
     g_warning ("failed to read memory stat, is /proc mounted?");
 }

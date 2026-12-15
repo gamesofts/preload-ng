@@ -1,16 +1,16 @@
 CC = gcc
-CFLAGS = -std=c11 -D_GNU_SOURCE -DVERSION=\"0.6.4\" -DPACKAGE=\"preload\" -DPACKAGE_STRING=\"preload-0.6.4\" -DPACKAGE_NAME=\"preload\" -DPACKAGE_BUGREPORT=\"https://github.com/preload-ng\" -DSYSCONFDIR=\"/etc\" -DPKGLOCALSTATEDIR=\"/var/lib/preload\" -DLOGDIR=\"/var/log\" -Wall -Wextra -Wno-unused-parameter -Wno-unused-result
+CFLAGS = -std=c11 -O2 -D_GNU_SOURCE -DVERSION=\"2.0.0\" -DPACKAGE=\"preload\" -DPACKAGE_STRING=\"preload-2.0.0\" -DPACKAGE_NAME=\"preload\" -DPACKAGE_BUGREPORT=\"https://github.com/gamesofts/preload-ng\" -DSYSCONFDIR=\"/etc\" -DPKGLOCALSTATEDIR=\"/var/lib/preload\" -DLOGDIR=\"/var/log\" -Wall -Wextra -Wno-unused-parameter -Wno-unused-result
 CFLAGS += $(shell pkg-config --cflags glib-2.0)
 # 3-pillar structure: monitoring, handling, algorithm
 CFLAGS += -Isrc/monitoring -Isrc/handling -Isrc/algorithm -Isrc/config -Isrc/daemon -Isrc/utils
 LDFLAGS = $(shell pkg-config --libs glib-2.0) -lm
 
 # Source files organized by pillar
-MONITORING_SRCS = src/monitoring/proc.c src/monitoring/spy.c
+MONITORING_SRCS = src/monitoring/proc.c src/monitoring/spy.c src/monitoring/disk.c src/monitoring/proc_events.c
 HANDLING_SRCS = src/handling/state.c src/handling/state_io.c src/handling/map.c src/handling/exe.c \
                 src/handling/readahead.c src/handling/madvise_utils.c src/handling/model_utils.c \
                 src/handling/context.c
-ALGORITHM_SRCS = src/algorithm/markov.c src/algorithm/vomm.c src/algorithm/prophet.c
+ALGORITHM_SRCS = src/algorithm/markov.c src/algorithm/vomm.c src/algorithm/adaptive.c src/algorithm/prophet.c
 CONFIG_SRCS = src/config/conf.c src/config/cmdline.c
 DAEMON_SRCS = src/daemon/preload.c
 UTILS_SRCS = src/utils/time_utils.c src/utils/log.c src/utils/power.c
@@ -23,7 +23,8 @@ TARGET = preload
 
 # Test files
 TEST_SRCS = src/tests/test_main.c src/tests/test_markov.c src/tests/test_vomm.c src/tests/test_state_io.c \
-            src/tests/test_exe.c src/tests/test_map.c src/tests/test_model_utils.c src/tests/test_time_utils.c
+            src/tests/test_exe.c src/tests/test_map.c src/tests/test_model_utils.c src/tests/test_time_utils.c \
+            src/tests/test_adaptive.c src/tests/test_readahead.c src/tests/test_simulation.c
 TEST_OBJS = $(TEST_SRCS:.c=.o)
 TEST_DEPS = $(TEST_SRCS:.c=.d)
 # Core objects needed for tests (exclude daemon entry point)
