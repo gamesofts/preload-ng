@@ -86,6 +86,8 @@ proc_is_universal_base_map (const char *path)
     "/libpam", "/libprocps", "/libsystemd", "/liblzma",
     "/liblz4", "/libgcrypt", "/libgpg-error", "/libz.",
     "/libblkid", "/libmount", "/libuuid", "/libsmartcols", "/libudev",
+    "/libcrypto", "/libssl", "/libkrb5", "/libk5crypto", "/libgssapi",
+    "/libldap", "/liblber", "/libsasl", "/libkeyutils", "/libcom_err",
     NULL
   };
 

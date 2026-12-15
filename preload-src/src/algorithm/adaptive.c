@@ -284,6 +284,40 @@ adaptive_on_exe_launch (preload_exe_t *exe, gboolean measure_mincore)
   exe->last_launch_time = state->time;
 }
 
+void
+adaptive_on_exe_discovered (preload_exe_t *exe, gboolean initial_bulk_scan)
+{
+  preload_metrics_t *m = &state->metrics;
+
+  if (!exe)
+    return;
+
+  if (m->expert_weights[0] <= 0.0 && m->expert_weights[1] <= 0.0)
+    adaptive_init_metrics (m);
+
+  /* Do not pollute out-of-sample hit/miss metrics or Hedge weights with
+   * executables the model had never seen before. */
+  if (!initial_bulk_scan) {
+    if (vomm_is_initialized ())
+      vomm_update (exe);
+
+    for (GSList *l = state->running_exes; l != NULL; l = l->next) {
+      preload_exe_t *running = (preload_exe_t *)l->data;
+      if (running && running != exe && exe_is_running (running))
+        preload_exe_record_cooccur (running, exe, 1.0);
+    }
+
+    exe->burst_score = exe_current_burst_heat (exe) + 1.0;
+  }
+
+  if (in_boot_phase ())
+    exe->boot_score += 1.0;
+
+  exe->launch_score += 1.0;
+  exe->launch_count++;
+  exe->last_launch_time = state->time;
+}
+
 /* Expert 1: Sparse Co-occurrence working-set affinity.
  *
  * Uses a specificity-weighted convex mixture over active running processes so the

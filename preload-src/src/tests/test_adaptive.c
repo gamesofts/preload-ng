@@ -530,10 +530,12 @@ test_cooccur_calibrated_with_many_daemons (void)
 static int
 test_proc_base_and_asset_filters (void)
 {
-  /* Base C-runtime/locale libs excluded from exe admission sizing */
+  /* Base C-runtime/locale/crypto libs excluded from exe admission sizing */
   ASSERT_TRUE (proc_is_universal_base_map ("/usr/lib/x86_64-linux-gnu/libc-2.31.so"));
   ASSERT_TRUE (proc_is_universal_base_map ("/usr/lib/locale/locale-archive"));
   ASSERT_TRUE (proc_is_universal_base_map ("/lib/x86_64-linux-gnu/ld-2.31.so"));
+  ASSERT_TRUE (proc_is_universal_base_map ("/usr/lib/x86_64-linux-gnu/libcrypto.so.1.1.1k"));
+  ASSERT_TRUE (proc_is_universal_base_map ("/usr/lib/x86_64-linux-gnu/libssl.so.1.1"));
   ASSERT_FALSE (proc_is_universal_base_map ("/opt/google/chrome/chrome"));
   ASSERT_FALSE (proc_is_universal_base_map ("/usr/lib/x86_64-linux-gnu/libQt5Core.so.5.12.8"));
 
@@ -552,6 +554,49 @@ test_proc_base_and_asset_filters (void)
   return TEST_PASS;
 }
 
+/* Verify initial startup discovery does not pollute OOS launch hit-rate or VOMM order,
+ * and repeated consecutive launches of a single tool do not erase workflow suffix context. */
+static int
+test_discovery_and_vomm_self_repeat_guard (void)
+{
+  init_test_env ();
+
+  preload_exe_t *a = preload_exe_new ("/usr/bin/app_a", FALSE, NULL);
+  preload_exe_t *b = preload_exe_new ("/usr/bin/app_b", FALSE, NULL);
+  preload_exe_t *c = preload_exe_new ("/usr/bin/app_c", FALSE, NULL);
+  preload_state_register_exe (a, FALSE);
+  preload_state_register_exe (b, FALSE);
+  preload_state_register_exe (c, FALSE);
+
+  /* Initial bulk discovery must NOT count as OOS misses */
+  adaptive_on_exe_discovered (a, TRUE);
+  adaptive_on_exe_discovered (b, TRUE);
+  adaptive_on_exe_discovered (c, TRUE);
+  ASSERT_TRUE (state->metrics.total_launches == 0);
+  ASSERT_TRUE (state->metrics.predicted_hits == 0);
+  ASSERT_TRUE (a->launch_count == 1 && b->launch_count == 1 && c->launch_count == 1);
+
+  /* Learn A -> B -> C workflow, then repeat B five times in a row before predicting */
+  for (int i = 0; i < 6; i++) {
+    vomm_update (a);
+    vomm_update (b);
+    vomm_update (c);
+  }
+  vomm_update (a);
+  vomm_update (b);
+  vomm_update (b);
+  vomm_update (b);
+  vomm_update (b);
+
+  /* Because consecutive self-repeats collapse, context is still [A, B] -> must still predict C! */
+  a->lnprob = b->lnprob = c->lnprob = 0.0;
+  vomm_predict ();
+  ASSERT_TRUE (c->expert_probs[PRELOAD_EXPERT_VOMM] > a->expert_probs[PRELOAD_EXPERT_VOMM] * 2.0);
+
+  cleanup_test_env ();
+  return TEST_PASS;
+}
+
 int
 test_adaptive_run (void)
 {
@@ -564,6 +609,7 @@ test_adaptive_run (void)
     { "test_cooccur_expert",                      test_cooccur_expert },
     { "test_cooccur_calibrated_with_many_daemons",test_cooccur_calibrated_with_many_daemons },
     { "test_proc_base_and_asset_filters",         test_proc_base_and_asset_filters },
+    { "test_discovery_and_vomm_self_repeat_guard",test_discovery_and_vomm_self_repeat_guard },
     { "test_hedge_meta_learner_adapts",           test_hedge_meta_learner_adapts },
     { "test_exponential_aging_habit_drift",       test_exponential_aging_habit_drift },
     { "test_bayesian_false_positive_suppression", test_bayesian_false_positive_suppression },

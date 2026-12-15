@@ -236,8 +236,13 @@ vomm_update (preload_exe_t *exe)
   if (uni)
     uni->weight += 1.0;
 
-  /* 2. Suffix transitions (Order 1 .. MAX_VOMM_DEPTH - 1) */
+  /* 2. Collapse consecutive self-repeats (A -> A -> A) so a periodic background
+   *    utility cannot flush the user's real multi-app workflow suffix context. */
   hist_len = vomm_system.history ? vomm_system.history->len : 0;
+  if (hist_len > 0 && g_ptr_array_index (vomm_system.history, hist_len - 1) == exe)
+    return;
+
+  /* 3. Suffix transitions (Order 1 .. MAX_VOMM_DEPTH - 1) */
   max_ctx = hist_len;
   if (max_ctx > (guint)(MAX_VOMM_DEPTH - 1))
     max_ctx = (guint)(MAX_VOMM_DEPTH - 1);

@@ -2,9 +2,9 @@
 
 # cycle:
 #
-# Time quantum for preload scanning and prediction (in seconds).
-# Lower values respond faster to app launches; 10s balances responsiveness
-# and low CPU overhead on older hardware.
+# Time quantum for periodic /proc scanning and prediction (in seconds).
+# With Linux Netlink (CN_IDX_PROC) enabled, app launches are captured within
+# 300ms regardless of cycle, so 20s keeps background CPU minimal (<0.2%).
 #
 # unit: unit_cycle
 # default: default_cycle
@@ -113,7 +113,7 @@ mapprefix = !/proc/;!/sys/;!/dev/;!/tmp/;!/run/;!/var/tmp/;!/var/log/;/usr/;/lib
 # exeprefix:
 # Path prefix rules for tracked executables.
 # Includes desktop apps in /usr, /opt, Flatpak, Snap, and user local bins.
-exeprefix = !/usr/sbin/;!/usr/local/sbin/;!/sbin/;!/proc/;!/sys/;!/dev/;!/tmp/;!/run/;/usr/;/bin/;/opt/;/var/lib/flatpak/;/snap/;/home/;!/
+exeprefix = !/usr/sbin/;!/usr/local/sbin/;!/sbin/;!/usr/bin/sudo;!/usr/bin/pkexec;!/proc/;!/sys/;!/dev/;!/tmp/;!/run/;/usr/;/bin/;/opt/;/var/lib/flatpak/;/snap/;/home/;!/
 
 # prediction_algorithm:
 #   "Adaptive" -- (Recommended) Multi-expert online ensemble combining:

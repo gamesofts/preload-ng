@@ -27,6 +27,12 @@ void adaptive_init_metrics (preload_metrics_t *m);
  * and updates all 4 experts. */
 void adaptive_on_exe_launch (preload_exe_t *exe, gboolean measure_mincore);
 
+/* Called when a previously unknown executable is discovered and registered for the
+ * first time. Seeds habit/model state without counting brand-new discoveries as
+ * out-of-sample prediction misses. When initial_bulk_scan is TRUE (already-running
+ * processes enumerated in hash order at startup), avoids injecting bogus VOMM order. */
+void adaptive_on_exe_discovered (preload_exe_t *exe, gboolean initial_bulk_scan);
+
 /* Compute per-expert calibrated probabilities and combine them into exe->predicted_prob
  * and exe->lnprob for all non-running executables. */
 void adaptive_predict (void);

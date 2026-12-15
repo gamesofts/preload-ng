@@ -16,8 +16,9 @@
 #include "exe.h"
 #include "markov.h"
 
-#define MAP_REFRESH_INTERVAL_SEC 600
-#define MAX_REFRESHES_PER_CYCLE  4
+#define MAP_REFRESH_INTERVAL_SEC  600
+#define BINARY_STAT_INTERVAL_SEC  120
+#define MAX_REFRESHES_PER_CYCLE   4
 
 static GSList *state_changed_exes = NULL;
 static GSList *new_running_exes = NULL;
@@ -115,7 +116,8 @@ running_process_callback (gpointer key, gpointer value, gpointer G_GNUC_UNUSED u
       queue_exe_refresh (exe, pid);
     } else if (exe->maps_refresh_time < 0 ||
                (state->time - exe->maps_refresh_time) >= MAP_REFRESH_INTERVAL_SEC ||
-               exe_binary_changed (exe)) {
+               ((state->time / BINARY_STAT_INTERVAL_SEC) != (exe->running_timestamp / BINARY_STAT_INTERVAL_SEC) &&
+                exe_binary_changed (exe))) {
       queue_exe_refresh (exe, pid);
     }
 
@@ -174,8 +176,11 @@ new_exe_callback (gpointer key, gpointer value, gpointer G_GNUC_UNUSED user_data
     preload_state_register_exe (exe, preload_is_markov_algorithm ());
     state->running_exes = g_slist_prepend (state->running_exes, exe);
 
-    /* Record initial launch event in Adaptive/VOMM model */
-    adaptive_on_exe_launch (exe, FALSE);
+    /* Register initial discovery without counting unseen apps as OOS prediction misses;
+     * during initial startup bulk scan, also avoid hash-ordered fake VOMM transitions. */
+    gboolean initial_bulk = (state->time - state->metrics.boot_session_start) <=
+                            (int64_t)conf->model.cycle * 2;
+    adaptive_on_exe_discovered (exe, initial_bulk);
   } else {
     g_hash_table_insert (state->bad_exes, g_strdup (path), GINT_TO_POINTER ((int)size));
   }
