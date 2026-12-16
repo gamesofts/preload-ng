@@ -14,6 +14,7 @@
 #include "cmdline.h"
 #include "conf.h"
 #include "state.h"
+#include "warmdirs.h"
 #include "adaptive.h"
 #include "vomm.h"
 #include "context.h"
@@ -52,6 +53,7 @@ sig_handler_sync (gpointer data)
   switch (GPOINTER_TO_INT (data)) {
     case SIGHUP:
       preload_conf_load (ctx->conffile, FALSE);
+      preload_warmdirs_invalidate ();
       preload_log_reopen (ctx->logfile);
       return G_SOURCE_CONTINUE;
     case SIGUSR1:

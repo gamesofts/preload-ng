@@ -21,6 +21,7 @@ free_conf (preload_conf_t *c)
 {
   g_strfreev (c->system.mapprefix);
   g_strfreev (c->system.exeprefix);
+  g_strfreev (c->system.warmdirs);
   g_free (c->system.prediction_algorithm);
 }
 
@@ -129,6 +130,12 @@ preload_conf_load (const char *conffile, gboolean fail)
     newconf.system.iobusypct = 100;
   if (newconf.system.autosave < 60)
     newconf.system.autosave = 60;
+  if (newconf.system.warmdirs_maxmb < 16)
+    newconf.system.warmdirs_maxmb = 16;
+  if (newconf.system.warmdirs_maxmb > 4096)
+    newconf.system.warmdirs_maxmb = 4096;
+  if (newconf.system.warmdirs_maxage_days < 0)
+    newconf.system.warmdirs_maxage_days = 0;
 
   if (newconf.system.prediction_algorithm) {
     char *s = newconf.system.prediction_algorithm;

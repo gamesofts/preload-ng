@@ -33,7 +33,7 @@ fi
 echo "Generating $OUTPUT_CONF..."
 
 I='[ \t]*\([^, \t]*\)[ \t]*'
-SEDSCRIPT=$(sed -e "s/confkey($I,$I,$I,$I,$I)/s@default_\3@\4@g; s@unit_\3@\5@g;/;" <"$KEYS_INPUT")
+SEDSCRIPT=$(sed -e "s/confkey($I,$I,$I,$I,$I)/s@default_\3\\\\b@\4@g; s@unit_\3\\\\b@\5@g;/;" <"$KEYS_INPUT")
 
 sed -e "$SEDSCRIPT" "$CONFIG_INPUT" >"$OUTPUT_CONF"
 

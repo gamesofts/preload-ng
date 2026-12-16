@@ -46,6 +46,9 @@ typedef struct _preload_metrics_t
   uint64_t session_skipped_resident_bytes;
   uint64_t session_yielded_cycles;
   uint64_t current_resident_cache_bytes;
+  uint32_t warmdirs_file_count;
+  uint64_t warmdirs_warm_bytes;
+  uint64_t warmdirs_prefetched_bytes;
   int64_t last_decay_time;           /* state->time of last global decay step */
   int64_t boot_session_start;        /* state->time when current session started */
   int64_t last_boottime_sec;         /* CLOCK_BOOTTIME seconds at last tick */

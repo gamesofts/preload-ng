@@ -10,6 +10,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <utime.h>
 #include <glib.h>
 
 #include "state.h"
@@ -17,6 +19,7 @@
 #include "map.h"
 #include "exe.h"
 #include "readahead.h"
+#include "warmdirs.h"
 #include "disk.h"
 
 #define TEST_PASS 0
@@ -186,6 +189,104 @@ test_dynamic_exemap_merge (void)
   return TEST_PASS;
 }
 
+/* Verify warmdirs scans hot recent files, skips stale/lock/log files, handles spaces,
+ * warms them via readahead_budget with cooldown, and never pollutes state->maps */
+static int
+test_warmdirs_hot_cache_warming (void)
+{
+  preload_conf_load (NULL, FALSE);
+  conf->system.iobusypct = 100;
+  conf->system.warmdirs_maxmb = 64;
+  conf->system.warmdirs_maxage_days = 14;
+  preload_disk_init ();
+  memset (state, 0, sizeof (*state));
+
+  char root[] = "/tmp/preload_wd_test_XXXXXX";
+  ASSERT_TRUE (mkdtemp (root) != NULL);
+
+  char *sub = g_build_filename (root, "Code Cache", NULL);
+  ASSERT_TRUE (mkdir (sub, 0755) == 0);
+
+  char *f_hot1 = g_build_filename (root, "0001a_0", NULL);
+  char *f_hot2 = g_build_filename (sub, "js_bytecode_0", NULL);
+  char *f_old  = g_build_filename (root, "stale_cache_0", NULL);
+  char *f_lock = g_build_filename (root, "LOCK", NULL);
+  char *f_log  = g_build_filename (root, "debug.log", NULL);
+  char *f_jrn  = g_build_filename (root, "Cookies-journal", NULL);
+  char *f_tiny = g_build_filename (root, "tiny_0", NULL);
+
+  char *buf = g_malloc (256 * 1024);
+  memset (buf, 0x3C, 256 * 1024);
+
+  int fd;
+  fd = open (f_hot1, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  ASSERT_TRUE (fd >= 0 && write (fd, buf, 256 * 1024) == 256 * 1024);
+  close (fd);
+
+  fd = open (f_hot2, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  ASSERT_TRUE (fd >= 0 && write (fd, buf, 128 * 1024) == 128 * 1024);
+  close (fd);
+
+  fd = open (f_old, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  ASSERT_TRUE (fd >= 0 && write (fd, buf, 64 * 1024) == 64 * 1024);
+  close (fd);
+  struct utimbuf ut;
+  ut.actime = ut.modtime = time (NULL) - (30 * 86400);
+  ASSERT_TRUE (utime (f_old, &ut) == 0);
+
+  fd = open (f_lock, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  ASSERT_TRUE (fd >= 0 && write (fd, buf, 4096) == 4096);
+  close (fd);
+
+  fd = open (f_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  ASSERT_TRUE (fd >= 0 && write (fd, buf, 4096) == 4096);
+  close (fd);
+
+  fd = open (f_jrn, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  ASSERT_TRUE (fd >= 0 && write (fd, buf, 4096) == 4096);
+  close (fd);
+
+  fd = open (f_tiny, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  ASSERT_TRUE (fd >= 0 && write (fd, buf, 200) == 200);
+  close (fd);
+
+  g_free (buf);
+
+  g_strfreev (conf->system.warmdirs);
+  conf->system.warmdirs = g_new0 (char *, 2);
+  conf->system.warmdirs[0] = g_strdup (root);
+
+  preload_warmdirs_invalidate ();
+  preload_readahead_stats_t s1, s2;
+  preload_warmdirs_tick (4LL * 1024LL * 1024LL, 32UL * 1024UL * 1024UL, &s1);
+
+  /* Only f_hot1 (256KB) and f_hot2 (128KB) should be selected */
+  ASSERT_TRUE (preload_warmdirs_file_count () == 2);
+  ASSERT_TRUE (state->metrics.warmdirs_file_count == 2);
+  ASSERT_TRUE (state->metrics.warmdirs_warm_bytes >= (256UL + 128UL) * 1024UL);
+
+  /* Second tick within cooldown MUST probe 0 files via mincore() */
+  preload_warmdirs_tick (4LL * 1024LL * 1024LL, 32UL * 1024UL * 1024UL, &s2);
+  ASSERT_TRUE (s2.files_probed_mincore == 0);
+  ASSERT_TRUE (s2.files_skipped_resident == 2);
+
+  /* Zero remaining I/O budget must safely no-op (never treat 0 as unlimited) */
+  preload_readahead_stats_t s3;
+  ASSERT_TRUE (preload_warmdirs_tick (4LL * 1024LL * 1024LL, 0, &s3) == 0);
+
+  preload_warmdirs_cleanup ();
+  g_strfreev (conf->system.warmdirs);
+  conf->system.warmdirs = NULL;
+
+  unlink (f_hot1); unlink (f_hot2); unlink (f_old);
+  unlink (f_lock); unlink (f_log); unlink (f_jrn); unlink (f_tiny);
+  rmdir (sub); rmdir (root);
+  g_free (sub); g_free (f_hot1); g_free (f_hot2); g_free (f_old);
+  g_free (f_lock); g_free (f_log); g_free (f_jrn); g_free (f_tiny);
+  preload_disk_cleanup ();
+  return TEST_PASS;
+}
+
 int
 test_readahead_run (void)
 {
@@ -195,6 +296,7 @@ test_readahead_run (void)
     { "test_mincore_and_zero_redundant_readahead", test_mincore_and_zero_redundant_readahead },
     { "test_resolve_disk_block",                   test_resolve_disk_block },
     { "test_dynamic_exemap_merge",                 test_dynamic_exemap_merge },
+    { "test_warmdirs_hot_cache_warming",           test_warmdirs_hot_cache_warming },
     { NULL, NULL }
   };
 

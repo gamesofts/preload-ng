@@ -21,6 +21,7 @@
 #include "model_utils.h"
 #include "time_utils.h"
 #include "power.h"
+#include "warmdirs.h"
 
 /* Global state singleton */
 preload_state_t state[1];
@@ -159,6 +160,7 @@ preload_state_free (void)
 {
   g_message ("freeing state memory begin");
   preload_proc_events_stop ();
+  preload_warmdirs_cleanup ();
   preload_spy_cleanup ();
   preload_disk_cleanup ();
 
@@ -238,6 +240,12 @@ preload_state_print_stats (FILE *out)
            (double)m->current_resident_cache_bytes / (1024.0 * 1024.0),
            (double)m->session_prefetched_bytes / (1024.0 * 1024.0),
            m->session_yielded_cycles);
+  if ((conf->system.warmdirs && conf->system.warmdirs[0]) || m->warmdirs_file_count > 0) {
+    fprintf (out, "Warm cache dirs:         %u files (%.1f MB warm, prefetched=%.1f MB)\n",
+             m->warmdirs_file_count,
+             (double)m->warmdirs_warm_bytes / (1024.0 * 1024.0),
+             (double)m->warmdirs_prefetched_bytes / (1024.0 * 1024.0));
+  }
   fprintf (out, "Launch hit rate:         %.1f%% lifetime (%" G_GUINT64_FORMAT "/%" G_GUINT64_FORMAT "), %.1f%% rolling EMA\n",
            lifetime_launch_hit, m->predicted_hits, m->total_launches, m->ema_launch_hit_rate * 100.0);
   fprintf (out, "Page-cache byte hit:     %.1f%% lifetime, %.1f%% rolling EMA\n",

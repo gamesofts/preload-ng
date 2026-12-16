@@ -67,6 +67,11 @@ typedef struct _preload_conf_t
     gboolean trackopenfiles; /* inspect /proc/<pid>/fd for read-only asset files */
     gboolean usenetlink;     /* use Linux CN_IDX_PROC exec events when permitted */
     gboolean pauseonbattery; /* pause heavy disk prefetch on battery power */
+
+    /* Optional hot cache directory warming (e.g. browser/CEF/IDE caches) */
+    char **warmdirs;
+    int warmdirs_maxmb;
+    int warmdirs_maxage_days;
   } system;
 
 } preload_conf_t;

@@ -8,8 +8,8 @@ LDFLAGS = $(shell pkg-config --libs glib-2.0) -lm
 # Source files organized by pillar
 MONITORING_SRCS = src/monitoring/proc.c src/monitoring/spy.c src/monitoring/disk.c src/monitoring/proc_events.c
 HANDLING_SRCS = src/handling/state.c src/handling/state_io.c src/handling/map.c src/handling/exe.c \
-                src/handling/readahead.c src/handling/madvise_utils.c src/handling/model_utils.c \
-                src/handling/context.c
+                src/handling/readahead.c src/handling/warmdirs.c src/handling/madvise_utils.c \
+                src/handling/model_utils.c src/handling/context.c
 ALGORITHM_SRCS = src/algorithm/markov.c src/algorithm/vomm.c src/algorithm/adaptive.c src/algorithm/prophet.c
 CONFIG_SRCS = src/config/conf.c src/config/cmdline.c
 DAEMON_SRCS = src/daemon/preload.c

@@ -12,6 +12,7 @@
 #include "conf.h"
 #include "state.h"
 #include "readahead.h"
+#include "warmdirs.h"
 #include "vomm.h"
 #include "adaptive.h"
 #include "exe.h"
@@ -296,8 +297,20 @@ preload_prophet_readahead (GPtrArray *maps_arr)
   budget_kb = preload_prophet_compute_mem_budget_kb (&memstat);
   remaining_kb = budget_kb;
 
-  if (budget_kb <= 0 || !maps_arr || maps_arr->len == 0) {
+  if (budget_kb <= 0) {
     g_debug ("[Prophet] Spare RAM budget=%" G_GINT64_FORMAT " KiB; skipping readahead", budget_kb);
+    return;
+  }
+
+  /* Adaptive per-cycle cold I/O budget: slightly faster during initial boot warm-up */
+  size_t io_budget_mb = (conf->system.iobudget > 0) ? (size_t)conf->system.iobudget : 32;
+  if (state->time - state->metrics.boot_session_start <= 300)
+    io_budget_mb = io_budget_mb * 2;
+  size_t io_budget_bytes = io_budget_mb * 1024UL * 1024UL;
+
+  if (!maps_arr || maps_arr->len == 0) {
+    if (conf->system.warmdirs && conf->system.warmdirs[0])
+      preload_warmdirs_tick (budget_kb, io_budget_bytes, NULL);
     return;
   }
 
@@ -325,14 +338,8 @@ preload_prophet_readahead (GPtrArray *maps_arr)
   g_debug ("[Prophet] Spare RAM cache target: %" G_GINT64_FORMAT " MB, selected %d maps (%" G_GINT64_FORMAT " MB)",
            (gint64)(budget_kb / 1024), selected, (gint64)((budget_kb - remaining_kb) / 1024));
 
+  memset (&ra_stats, 0, sizeof (ra_stats));
   if (selected > 0) {
-    /* Adaptive per-cycle cold I/O budget: slightly faster during initial boot warm-up */
-    size_t io_budget_mb = (conf->system.iobudget > 0) ? (size_t)conf->system.iobudget : 32;
-    if (state->time - state->metrics.boot_session_start <= 300)
-      io_budget_mb = io_budget_mb * 2;
-    size_t io_budget_bytes = io_budget_mb * 1024UL * 1024UL;
-
-    memset (&ra_stats, 0, sizeof (ra_stats));
     preload_readahead_budget ((preload_map_t **)maps_arr->pdata, selected, io_budget_bytes, &ra_stats);
 
     state->metrics.session_prefetched_bytes += ra_stats.prefetched_bytes;
@@ -351,6 +358,15 @@ preload_prophet_readahead (GPtrArray *maps_arr)
              (double)ra_stats.already_resident_bytes / (1024.0 * 1024.0),
              ra_stats.files_probed_mincore,
              ra_stats.yielded_to_disk ? " [YIELDED to foreground disk I/O]" : "");
+  }
+
+  /* Gently warm configured cache directories (e.g. Chromium/CEF/DingTalk caches)
+   * using only leftover per-cycle I/O budget when foreground disk is idle. */
+  if (!ra_stats.yielded_to_disk && conf->system.warmdirs && conf->system.warmdirs[0]) {
+    size_t rem_io = (ra_stats.prefetched_bytes < io_budget_bytes)
+                      ? (io_budget_bytes - (size_t)ra_stats.prefetched_bytes)
+                      : 0;
+    preload_warmdirs_tick (budget_kb, rem_io, NULL);
   }
 
   g_hash_table_destroy (selected_set);

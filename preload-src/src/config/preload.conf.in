@@ -181,3 +181,30 @@ usenetlink = default_usenetlink
 # Pause background disk prefetching while running on battery power.
 # default: default_pauseonbattery
 pauseonbattery = default_pauseonbattery
+
+# warmdirs:
+# Optional semicolon-separated list of hot cache/asset directories to pre-warm
+# read-only into spare RAM (e.g., Chromium/CEF/DingTalk Cache_Data, Code Cache,
+# IndexedDB, or IDE caches). Files are NOT persisted in preload.state; they are
+# scanned infrequently, filtered by recency, sorted by physical disk block
+# (FIEMAP), and prefetched gently after main app maps using remaining I/O budget.
+#
+# Example:
+#   warmdirs = /home/user/.cache/google-chrome/Default/Cache/Cache_Data;/home/user/.cache/google-chrome/Default/Code Cache
+#
+# default: (empty - disabled)
+# warmdirs =
+
+# warmdirs_maxmb:
+# Maximum total megabytes of hot files to keep warm across all warmdirs
+# (also automatically bounded to <= 25% of spare-RAM cache budget).
+# unit: unit_warmdirs_maxmb
+# default: default_warmdirs_maxmb
+warmdirs_maxmb = default_warmdirs_maxmb
+
+# warmdirs_maxage_days:
+# Only warm files modified within the last N days (0 = no age limit).
+# Focuses spare RAM on recently active web/app caches while ignoring stale files.
+# unit: unit_warmdirs_maxage_days
+# default: default_warmdirs_maxage_days
+warmdirs_maxage_days = default_warmdirs_maxage_days
