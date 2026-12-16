@@ -262,7 +262,7 @@ mark_selected_exes_prefetched (GHashTable *selected_maps)
   g_hash_table_iter_init (&iter, state->exes);
   while (g_hash_table_iter_next (&iter, &key, &value)) {
     preload_exe_t *exe = (preload_exe_t *)value;
-    if (!exe || exe_is_running (exe) || exe->predicted_prob < 0.02 || !exe->exemaps)
+    if (!exe || exe_is_running (exe) || exe->predicted_prob <= 1e-6 || !exe->exemaps)
       continue;
 
     guint matched = 0;

@@ -41,6 +41,7 @@ typedef struct _read_context_t
   char *path;
   GHashTable *maps;
   GHashTable *exes;
+  GHashTable *seen_exemaps; /* preload_exe_t* -> GHashTable(preload_map_t* -> preload_exemap_t*) */
   gpointer data;
   GError *err;
   char filebuf[FILELEN];
@@ -159,8 +160,22 @@ read_exemap (read_context_t *rc)
     return;
   }
 
+  GHashTable *exe_map_set = g_hash_table_lookup (rc->seen_exemaps, exe);
+  if (!exe_map_set) {
+    exe_map_set = g_hash_table_new (g_direct_hash, g_direct_equal);
+    g_hash_table_insert (rc->seen_exemaps, exe, exe_map_set);
+  }
+
+  exemap = g_hash_table_lookup (exe_map_set, map);
+  if (exemap) {
+    if (prob > exemap->prob)
+      exemap->prob = prob;
+    return;
+  }
+
   exemap = preload_exemap_new_from_exe (exe, map);
   exemap->prob = prob;
+  g_hash_table_insert (exe_map_set, map, exemap);
 }
 
 static void
@@ -355,6 +370,7 @@ read_state (GIOChannel *f)
 
   rc.maps = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)preload_map_unref);
   rc.exes = g_hash_table_new (g_direct_hash, g_direct_equal);
+  rc.seen_exemaps = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_hash_table_destroy);
 
   linebuf = g_string_sized_new (FILELEN + 128);
   lineno = 0;
@@ -414,6 +430,7 @@ read_state (GIOChannel *f)
   }
 
   g_string_free (linebuf, TRUE);
+  g_hash_table_destroy (rc.seen_exemaps);
   g_hash_table_destroy (rc.exes);
   g_hash_table_destroy (rc.maps);
 

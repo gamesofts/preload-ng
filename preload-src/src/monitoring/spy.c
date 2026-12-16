@@ -151,6 +151,9 @@ new_exe_callback (gpointer key, gpointer value, gpointer G_GNUC_UNUSED user_data
   if (g_hash_table_lookup (state->exes, path))
     return;
 
+  if (!proc_pid_matches_exe (pid, path))
+    return;
+
   size = proc_get_maps (pid, NULL, NULL);
   if (!size)
     return;
@@ -195,6 +198,9 @@ refresh_exe_callback (gpointer key, gpointer value, gpointer G_GNUC_UNUSED user_
   size_t size;
 
   if (!exe || !exe->path || !g_hash_table_lookup (state->exes, exe->path))
+    return;
+
+  if (!proc_pid_matches_exe (pid, exe->path))
     return;
 
   size = proc_get_maps (pid, state->maps, &fresh_exemaps);

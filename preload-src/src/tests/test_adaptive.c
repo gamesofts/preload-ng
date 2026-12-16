@@ -551,6 +551,61 @@ test_proc_base_and_asset_filters (void)
   ASSERT_FALSE (proc_is_excluded_asset ("/home/u/.local/lib/ibus-rime/librime.so.1.17.0"));
   ASSERT_FALSE (proc_is_excluded_asset ("/home/u/.cache/fontconfig/abc-le64.cache-11"));
   ASSERT_FALSE (proc_is_excluded_asset ("/usr/share/fonts/truetype/noto/NotoSans.ttf"));
+
+  /* Injected LD_PRELOAD and /opt/ libs inside system /usr/bin tools must be ignored for admission */
+  char *preload_list[] = { "libcef.so", NULL };
+  ASSERT_TRUE (proc_is_injected_map_for_exe (
+      "/usr/bin/head",
+      "/opt/apps/com.com.alibaba.taurus.tbsxxchjpro/files/3.23.0-Release.8/plugins/dtwebview/libcef.so",
+      preload_list));
+  ASSERT_TRUE (proc_is_injected_map_for_exe (
+      "/usr/bin/dpkg",
+      "/opt/certaide.kylin/files/libxtxapp.so.x86_64",
+      NULL));
+  ASSERT_FALSE (proc_is_injected_map_for_exe (
+      "/opt/apps/com.com.alibaba.taurus.tbsxxchjpro/files/3.23.0-Release.8/com.com.alibaba.taurus.tbsxxchjpro",
+      "/opt/apps/com.com.alibaba.taurus.tbsxxchjpro/files/3.23.0-Release.8/plugins/dtwebview/libcef.so",
+      NULL));
+  ASSERT_FALSE (proc_is_injected_map_for_exe (
+      "/usr/bin/mate-terminal",
+      "/usr/lib/x86_64-linux-gnu/libgtk-3.so.0",
+      NULL));
+  return TEST_PASS;
+}
+
+/* Verify duplicate EXEMAP entries in persisted state files are deduplicated cleanly on load */
+static int
+test_state_exemap_dedup_on_load (void)
+{
+  init_test_env ();
+
+  char tmpfile[] = "/tmp/preload_dedup_test_XXXXXX";
+  int fd = mkstemp (tmpfile);
+  ASSERT_TRUE (fd >= 0);
+  close (fd);
+
+  FILE *fp = fopen (tmpfile, "w");
+  ASSERT_TRUE (fp != NULL);
+  fprintf (fp, "PRELOAD\t2.0.0\t500\n");
+  fprintf (fp, "MAP\t1\t10\t0\t1048576\t-1\tfile:///usr/share/fonts/test.ttc\n");
+  fprintf (fp, "EXE\t1\t10\t100\t-1\tfile:///opt/kingsoft/wps-office/office6/et\n");
+  fprintf (fp, "EXEMAP\t1\t1\t0.4\n");
+  fprintf (fp, "EXEMAP\t1\t1\t0.95\n");
+  fprintf (fp, "EXEMAP\t1\t1\t0.6\n");
+  fclose (fp);
+
+  char *err = preload_state_read_file (tmpfile);
+  ASSERT_TRUE (err == NULL);
+
+  preload_exe_t *et = g_hash_table_lookup (state->exes, "/opt/kingsoft/wps-office/office6/et");
+  ASSERT_TRUE (et != NULL);
+  ASSERT_TRUE (et->exemaps->len == 1);
+  ASSERT_TRUE (et->size == 1048576);
+  preload_exemap_t *em = g_ptr_array_index (et->exemaps, 0);
+  ASSERT_TRUE (fabs (em->prob - 0.95) < 1e-6);
+
+  unlink (tmpfile);
+  cleanup_test_env ();
   return TEST_PASS;
 }
 
@@ -609,6 +664,7 @@ test_adaptive_run (void)
     { "test_cooccur_expert",                      test_cooccur_expert },
     { "test_cooccur_calibrated_with_many_daemons",test_cooccur_calibrated_with_many_daemons },
     { "test_proc_base_and_asset_filters",         test_proc_base_and_asset_filters },
+    { "test_state_exemap_dedup_on_load",          test_state_exemap_dedup_on_load },
     { "test_discovery_and_vomm_self_repeat_guard",test_discovery_and_vomm_self_repeat_guard },
     { "test_hedge_meta_learner_adapts",           test_hedge_meta_learner_adapts },
     { "test_exponential_aging_habit_drift",       test_exponential_aging_habit_drift },

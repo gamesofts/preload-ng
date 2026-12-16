@@ -60,4 +60,12 @@ gboolean proc_is_universal_base_map (const char *path);
 /* TRUE if path is a volatile log/shm/wal/media/personal-document file to exclude from mapping */
 gboolean proc_is_excluded_asset (const char *path);
 
+/* TRUE if map_path looks like an injected library (via LD_PRELOAD or /opt/ into a system bin) */
+gboolean proc_is_injected_map_for_exe (const char *exe_path,
+                                       const char *map_path,
+                                       char * const *ld_preload_basenames);
+
+/* Verify /proc/<pid>/exe still resolves to expected_path (guards against PID reuse races) */
+gboolean proc_pid_matches_exe (pid_t pid, const char *expected_path);
+
 #endif
