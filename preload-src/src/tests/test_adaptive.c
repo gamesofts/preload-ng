@@ -556,20 +556,25 @@ test_proc_base_and_asset_filters (void)
   char *preload_list[] = { "libcef.so", NULL };
   ASSERT_TRUE (proc_is_injected_map_for_exe (
       "/usr/bin/head",
-      "/opt/apps/com.com.alibaba.taurus.tbsxxchjpro/files/3.23.0-Release.8/plugins/dtwebview/libcef.so",
+      "/opt/apps/com.example.cefapp/plugins/libcef.so",
       preload_list));
   ASSERT_TRUE (proc_is_injected_map_for_exe (
       "/usr/bin/dpkg",
-      "/opt/certaide.kylin/files/libxtxapp.so.x86_64",
+      "/opt/example-vendor/libhook.so",
       NULL));
   ASSERT_FALSE (proc_is_injected_map_for_exe (
-      "/opt/apps/com.com.alibaba.taurus.tbsxxchjpro/files/3.23.0-Release.8/com.com.alibaba.taurus.tbsxxchjpro",
-      "/opt/apps/com.com.alibaba.taurus.tbsxxchjpro/files/3.23.0-Release.8/plugins/dtwebview/libcef.so",
+      "/opt/apps/com.example.cefapp/cefapp",
+      "/opt/apps/com.example.cefapp/plugins/libcef.so",
       NULL));
   ASSERT_FALSE (proc_is_injected_map_for_exe (
       "/usr/bin/mate-terminal",
       "/usr/lib/x86_64-linux-gnu/libgtk-3.so.0",
       NULL));
+
+  /* System binaries launched under inherited LD_PRELOAD defer admission entirely */
+  ASSERT_TRUE (proc_should_skip_tainted_admission ("/usr/bin/tr", preload_list));
+  ASSERT_FALSE (proc_should_skip_tainted_admission ("/opt/apps/com.example.cefapp/cefapp", preload_list));
+  ASSERT_FALSE (proc_should_skip_tainted_admission ("/usr/bin/mate-terminal", NULL));
   return TEST_PASS;
 }
 

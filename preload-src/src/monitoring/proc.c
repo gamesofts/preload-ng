@@ -240,6 +240,24 @@ proc_read_ld_preload_basenames (pid_t pid)
   return (char **)g_ptr_array_free (list, FALSE);
 }
 
+static gboolean
+is_system_bin_path (const char *exe_path)
+{
+  return exe_path != NULL &&
+         (strncmp (exe_path, "/usr/bin/", 9) == 0 ||
+          strncmp (exe_path, "/bin/", 5) == 0 ||
+          strncmp (exe_path, "/usr/libexec/", 13) == 0);
+}
+
+gboolean
+proc_should_skip_tainted_admission (const char *exe_path,
+                                    char * const *ld_preload_basenames)
+{
+  return is_system_bin_path (exe_path) &&
+         ld_preload_basenames != NULL &&
+         ld_preload_basenames[0] != NULL;
+}
+
 gboolean
 proc_is_injected_map_for_exe (const char *exe_path,
                               const char *map_path,
@@ -259,14 +277,9 @@ proc_is_injected_map_for_exe (const char *exe_path,
 
   /* Standard distro binaries in /usr/bin, /bin, /usr/libexec do not legitimately
    * link /opt/ libraries; any /opt/ mapping inside them comes from LD_PRELOAD or
-   * third-party wrapper injection (e.g. Electron/CEF apps spawning head/ip). */
-  if (exe_path &&
-      (strncmp (exe_path, "/usr/bin/", 9) == 0 ||
-       strncmp (exe_path, "/bin/", 5) == 0 ||
-       strncmp (exe_path, "/usr/libexec/", 13) == 0) &&
-      strncmp (map_path, "/opt/", 5) == 0) {
+   * third-party wrapper injection (e.g. Electron/CEF apps spawning head/ip/tr). */
+  if (is_system_bin_path (exe_path) && strncmp (map_path, "/opt/", 5) == 0)
     return TRUE;
-  }
 
   return FALSE;
 }
@@ -351,6 +364,13 @@ proc_get_maps (pid_t pid, GHashTable *maps, GPtrArray **exemaps)
         exe_path = exe_buf;
     }
     ld_preload = proc_read_ld_preload_basenames (pid);
+    if (proc_should_skip_tainted_admission (exe_path, ld_preload)) {
+      /* Defer admission: LD_PRELOAD pulls transitive DT_NEEDED system libs into
+       * tiny child utilities (e.g. tr/head/ip spawned by Electron/CEF wrappers). */
+      fclose (in);
+      g_strfreev (ld_preload);
+      return 0;
+    }
   } else if (exemaps) {
     seen_exemaps = g_hash_table_new ((GHashFunc)preload_map_hash, (GEqualFunc)preload_map_equal);
   }

@@ -113,7 +113,7 @@ mapprefix = !/proc/;!/sys/;!/dev/;!/tmp/;!/run/;!/var/tmp/;!/var/log/;/usr/;/lib
 # exeprefix:
 # Path prefix rules for tracked executables.
 # Includes desktop apps in /usr, /opt, Flatpak, Snap, and user local bins.
-exeprefix = !/usr/sbin/;!/usr/local/sbin/;!/sbin/;!/usr/bin/sudo;!/usr/bin/pkexec;!/proc/;!/sys/;!/dev/;!/tmp/;!/run/;/usr/;/bin/;/opt/;/var/lib/flatpak/;/snap/;/home/;!/
+exeprefix = !/usr/sbin/;!/usr/local/sbin/;!/sbin/;!/usr/bin/sudo;!/usr/bin/pkexec;!/usr/bin/apt-get;!/usr/lib/apt/;!/usr/bin/kmod;!/proc/;!/sys/;!/dev/;!/tmp/;!/run/;/usr/;/bin/;/opt/;/var/lib/flatpak/;/snap/;/home/;!/
 
 # prediction_algorithm:
 #   "Adaptive" -- (Recommended) Multi-expert online ensemble combining:

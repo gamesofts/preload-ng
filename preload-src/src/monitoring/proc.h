@@ -65,6 +65,11 @@ gboolean proc_is_injected_map_for_exe (const char *exe_path,
                                        const char *map_path,
                                        char * const *ld_preload_basenames);
 
+/* TRUE if a system binary (/usr/bin, /bin, /usr/libexec) is running with LD_PRELOAD set,
+ * meaning its mapped size is tainted by injected libs and their transitive DT_NEEDED deps. */
+gboolean proc_should_skip_tainted_admission (const char *exe_path,
+                                             char * const *ld_preload_basenames);
+
 /* Verify /proc/<pid>/exe still resolves to expected_path (guards against PID reuse races) */
 gboolean proc_pid_matches_exe (pid_t pid, const char *expected_path);
 
