@@ -16,21 +16,25 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
-#define WARMDIRS_RESCAN_INTERVAL_SEC 900
-#define WARMDIRS_MAX_DEPTH           4
-#define WARMDIRS_MAX_FILES_WALKED    32768
-#define WARMDIRS_MIN_FILE_BYTES      1024UL
-#define WARMDIRS_MAX_FILE_BYTES      (64UL * 1024UL * 1024UL)
+#define WARMDIRS_RESCAN_INTERVAL_SEC     900
+#define WARMDIRS_MAX_DEPTH               4
+#define WARMDIRS_MAX_FILES_WALKED        32768
+#define WARMDIRS_MIN_FILE_BYTES          1024UL
+#define WARMDIRS_MAX_DIR_FILE_BYTES      (64UL * 1024UL * 1024UL)
+#define WARMDIRS_MAX_EXPLICIT_FILE_BYTES (512UL * 1024UL * 1024UL)
+#define WARMDIRS_SLICE_BYTES             (16UL * 1024UL * 1024UL)
 
 typedef struct _warm_scan_item_t
 {
   char *path;
   size_t size;
   int64_t mtime;
+  gboolean is_explicit;
 } warm_scan_item_t;
 
 static GPtrArray *warm_maps = NULL;     /* elements: preload_map_t* (unregistered, owned here) */
-static GHashTable *warm_by_path = NULL; /* key: map->path (borrowed), value: preload_map_t* */
+static GHashTable *warm_by_key = NULL;  /* key: preload_map_t* (path+off+len), value: preload_map_t* */
+static uint32_t warm_logical_files = 0; /* distinct logical files represented in warm_maps */
 static int64_t last_scan_boot = 0;
 static gint64 warm_seq_counter = 1;
 
@@ -143,7 +147,7 @@ walk_warmdir_recursive (const char *dir_path,
     }
 
     if ((size_t)st.st_size < WARMDIRS_MIN_FILE_BYTES ||
-        (size_t)st.st_size > WARMDIRS_MAX_FILE_BYTES) {
+        (size_t)st.st_size > WARMDIRS_MAX_DIR_FILE_BYTES) {
       g_free (full);
       continue;
     }
@@ -157,6 +161,7 @@ walk_warmdir_recursive (const char *dir_path,
     it->path = full; /* transfer ownership */
     it->size = (size_t)st.st_size;
     it->mtime = (int64_t)st.st_mtime;
+    it->is_explicit = FALSE;
     g_ptr_array_add (items, it);
   }
 
@@ -164,10 +169,13 @@ walk_warmdir_recursive (const char *dir_path,
 }
 
 static gint
-cmp_scan_item_mtime_desc (gconstpointer a, gconstpointer b)
+cmp_scan_item_priority (gconstpointer a, gconstpointer b)
 {
   const warm_scan_item_t *ia = *(const warm_scan_item_t *const *)a;
   const warm_scan_item_t *ib = *(const warm_scan_item_t *const *)b;
+  /* Explicitly configured single files (e.g. AppImage, SQLite index) always take priority */
+  if (ia->is_explicit != ib->is_explicit)
+    return ia->is_explicit ? -1 : 1;
   if (ia->mtime > ib->mtime) return -1;
   if (ia->mtime < ib->mtime) return 1;
   if (ia->size > ib->size) return -1;
@@ -192,16 +200,35 @@ warmdirs_rescan (int64_t spare_ram_budget_kb)
 
   if (conf->system.warmdirs) {
     for (int i = 0; conf->system.warmdirs[i] != NULL; i++) {
-      char *dir = g_strdup (conf->system.warmdirs[i]);
-      g_strstrip (dir);
-      if (*dir == '/')
-        walk_warmdir_recursive (dir, 0, min_mtime, items, &walked);
-      g_free (dir);
+      char *entry = g_strdup (conf->system.warmdirs[i]);
+      g_strstrip (entry);
+      if (*entry == '/') {
+        struct stat st;
+        if (stat (entry, &st) == 0) {
+          if (S_ISREG (st.st_mode)) {
+            /* Explicit single file (e.g. .AppImage, global-messages-db.sqlite):
+             * allow up to 512 MB and ignore maxage_days so static binaries still warm. */
+            if ((size_t)st.st_size >= WARMDIRS_MIN_FILE_BYTES &&
+                (size_t)st.st_size <= WARMDIRS_MAX_EXPLICIT_FILE_BYTES) {
+              warm_scan_item_t *it = g_new0 (warm_scan_item_t, 1);
+              it->path = g_strdup (entry);
+              it->size = (size_t)st.st_size;
+              it->mtime = (int64_t)st.st_mtime;
+              it->is_explicit = TRUE;
+              g_ptr_array_add (items, it);
+              walked++;
+            }
+          } else if (S_ISDIR (st.st_mode)) {
+            walk_warmdir_recursive (entry, 0, min_mtime, items, &walked);
+          }
+        }
+      }
+      g_free (entry);
     }
   }
 
-  /* Prioritize most recently modified (hot) cache entries first */
-  g_ptr_array_sort (items, cmp_scan_item_mtime_desc);
+  /* Prioritize explicit single files, then most recently modified (hot) cache entries */
+  g_ptr_array_sort (items, cmp_scan_item_priority);
 
   /* Cap warmdirs total footprint to min(warmdirs_maxmb, 25% of spare RAM budget) */
   size_t max_bytes = (size_t)(conf->system.warmdirs_maxmb > 0 ? conf->system.warmdirs_maxmb : 512)
@@ -213,8 +240,9 @@ warmdirs_rescan (int64_t spare_ram_budget_kb)
   }
 
   GPtrArray *new_maps = g_ptr_array_new_with_free_func (warm_map_free_cb);
-  GHashTable *new_by_path = g_hash_table_new (g_str_hash, g_str_equal);
+  GHashTable *new_by_key = g_hash_table_new ((GHashFunc)preload_map_hash, (GEqualFunc)preload_map_equal);
   size_t total_bytes = 0;
+  uint32_t logical_files = 0;
 
   for (guint i = 0; i < items->len; i++) {
     warm_scan_item_t *it = g_ptr_array_index (items, i);
@@ -223,48 +251,66 @@ warmdirs_rescan (int64_t spare_ram_budget_kb)
     if (total_bytes + it->size > max_bytes)
       continue;
 
-    preload_map_t *m = preload_map_new (it->path, 0, it->size);
-    if (!m)
-      continue;
+    /* Slice large files (> 16 MB) into 16 MB extents so per-cycle iobudget (e.g. 32 MB)
+     * streams them smoothly without disk stutter and mincore() skips warm slices. */
+    size_t off = 0;
+    const char *canonical_path = NULL;
+    while (off < it->size) {
+      size_t chunk = it->size - off;
+      if (chunk > WARMDIRS_SLICE_BYTES)
+        chunk = WARMDIRS_SLICE_BYTES;
 
-    /* Carry over cached residency/FIEMAP metadata if file was unchanged since last scan */
-    preload_map_t *prev = warm_by_path ? g_hash_table_lookup (warm_by_path, it->path) : NULL;
-    if (prev && prev->length == it->size && prev->mtime == it->mtime) {
-      m->seq = prev->seq;
-      m->block = prev->block;
-      m->dev = prev->dev;
-      m->ino = prev->ino;
-      m->mtime = prev->mtime;
-      m->last_checked = prev->last_checked;
-      m->last_prefetched = prev->last_prefetched;
-      m->resident_ratio = prev->resident_ratio;
-    } else {
-      m->seq = warm_seq_counter++;
-      m->mtime = it->mtime;
+      preload_map_t *m = preload_map_new (it->path, off, chunk);
+      if (!m)
+        break;
+
+      preload_map_t *prev = warm_by_key ? g_hash_table_lookup (warm_by_key, m) : NULL;
+      if (prev && prev->mtime == it->mtime) {
+        m->seq = prev->seq;
+        m->block = prev->block;
+        m->dev = prev->dev;
+        m->ino = prev->ino;
+        m->mtime = prev->mtime;
+        m->last_checked = prev->last_checked;
+        m->last_prefetched = prev->last_prefetched;
+        m->resident_ratio = prev->resident_ratio;
+      } else {
+        m->seq = warm_seq_counter++;
+        m->mtime = it->mtime;
+      }
+
+      if (!canonical_path)
+        canonical_path = m->path;
+
+      g_ptr_array_add (new_maps, m);
+      g_hash_table_insert (new_by_key, m, m);
+      off += chunk;
     }
 
-    g_ptr_array_add (new_maps, m);
-    g_hash_table_insert (new_by_path, m->path, m);
-    g_hash_table_add (seen_paths, m->path);
-    total_bytes += it->size;
+    if (canonical_path) {
+      g_hash_table_add (seen_paths, (gpointer)canonical_path);
+      total_bytes += it->size;
+      logical_files++;
+    }
   }
 
   g_hash_table_destroy (seen_paths);
   g_ptr_array_free (items, TRUE);
 
-  if (warm_by_path)
-    g_hash_table_destroy (warm_by_path);
+  if (warm_by_key)
+    g_hash_table_destroy (warm_by_key);
   if (warm_maps)
     g_ptr_array_free (warm_maps, TRUE);
 
   warm_maps = new_maps;
-  warm_by_path = new_by_path;
+  warm_by_key = new_by_key;
+  warm_logical_files = logical_files;
   last_scan_boot = preload_get_boottime ();
   if (last_scan_boot <= 0)
     last_scan_boot = 1;
 
-  g_debug ("[WarmDirs] Scanned %d files -> selected %u hot cache files (%.1f MB / cap %.1f MB)",
-           walked, warm_maps->len,
+  g_debug ("[WarmDirs] Scanned %d files -> selected %u files (%u extents, %.1f MB / cap %.1f MB)",
+           walked, warm_logical_files, warm_maps->len,
            (double)total_bytes / (1024.0 * 1024.0),
            (double)max_bytes / (1024.0 * 1024.0));
 }
@@ -292,7 +338,7 @@ preload_warmdirs_tick (int64_t spare_ram_budget_kb,
     warmdirs_rescan (spare_ram_budget_kb);
   }
 
-  state->metrics.warmdirs_file_count = warm_maps ? warm_maps->len : 0;
+  state->metrics.warmdirs_file_count = warm_logical_files;
 
   /* Respect per-cycle I/O budget: if main app maps already consumed the full cycle budget,
    * wait cleanly for the next cycle (0 in preload_readahead_budget means unlimited!). */
@@ -332,19 +378,20 @@ preload_warmdirs_invalidate (void)
 void
 preload_warmdirs_cleanup (void)
 {
-  if (warm_by_path) {
-    g_hash_table_destroy (warm_by_path);
-    warm_by_path = NULL;
+  if (warm_by_key) {
+    g_hash_table_destroy (warm_by_key);
+    warm_by_key = NULL;
   }
   if (warm_maps) {
     g_ptr_array_free (warm_maps, TRUE);
     warm_maps = NULL;
   }
+  warm_logical_files = 0;
   last_scan_boot = 0;
 }
 
 uint32_t
 preload_warmdirs_file_count (void)
 {
-  return warm_maps ? warm_maps->len : 0;
+  return warm_logical_files;
 }

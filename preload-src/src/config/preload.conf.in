@@ -183,14 +183,16 @@ usenetlink = default_usenetlink
 pauseonbattery = default_pauseonbattery
 
 # warmdirs:
-# Optional semicolon-separated list of hot cache/asset directories to pre-warm
-# read-only into spare RAM (e.g., Chromium/CEF/DingTalk Cache_Data, Code Cache,
-# IndexedDB, or IDE caches). Files are NOT persisted in preload.state; they are
-# scanned infrequently, filtered by recency, sorted by physical disk block
-# (FIEMAP), and prefetched gently after main app maps using remaining I/O budget.
+# Optional semicolon-separated list of hot cache directories OR explicit files
+# to pre-warm read-only into spare RAM (e.g. browser/CEF Cache_Data, Code Cache,
+# IndexedDB, .AppImage packages, or large SQLite index files).
+# - Directories are scanned every 15m and filtered by warmdirs_maxage_days.
+# - Explicit single files ignore warmdirs_maxage_days (up to 512 MB each) and
+#   are sliced into 16 MB extents so per-cycle iobudget streams them smoothly.
+# - Entries are NOT persisted into preload.state.
 #
 # Example:
-#   warmdirs = /home/user/.cache/google-chrome/Default/Cache/Cache_Data;/home/user/.cache/google-chrome/Default/Code Cache
+#   warmdirs = /home/user/.cache/google-chrome/Default/Cache;/home/user/.local/opt/app/MyApp.AppImage
 #
 # default: (empty - disabled)
 # warmdirs =

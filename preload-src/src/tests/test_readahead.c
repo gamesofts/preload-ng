@@ -210,6 +210,7 @@ test_warmdirs_hot_cache_warming (void)
   char *f_hot1 = g_build_filename (root, "0001a_0", NULL);
   char *f_hot2 = g_build_filename (sub, "js_bytecode_0", NULL);
   char *f_old  = g_build_filename (root, "stale_cache_0", NULL);
+  char *f_exp  = g_build_filename (root, "static_app.AppImage", NULL);
   char *f_lock = g_build_filename (root, "LOCK", NULL);
   char *f_log  = g_build_filename (root, "debug.log", NULL);
   char *f_jrn  = g_build_filename (root, "Cookies-journal", NULL);
@@ -234,6 +235,16 @@ test_warmdirs_hot_cache_warming (void)
   ut.actime = ut.modtime = time (NULL) - (30 * 86400);
   ASSERT_TRUE (utime (f_old, &ut) == 0);
 
+  /* Explicit 20 MB file backdated 60 days: MUST bypass maxage_days and slice into 2 extents (16MB + 4MB) */
+  fd = open (f_exp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  ASSERT_TRUE (fd >= 0);
+  for (int c = 0; c < 80; c++) {
+    ASSERT_TRUE (write (fd, buf, 256 * 1024) == 256 * 1024);
+  }
+  close (fd);
+  ut.actime = ut.modtime = time (NULL) - (60 * 86400);
+  ASSERT_TRUE (utime (f_exp, &ut) == 0);
+
   fd = open (f_lock, O_WRONLY | O_CREAT | O_TRUNC, 0644);
   ASSERT_TRUE (fd >= 0 && write (fd, buf, 4096) == 4096);
   close (fd);
@@ -253,22 +264,23 @@ test_warmdirs_hot_cache_warming (void)
   g_free (buf);
 
   g_strfreev (conf->system.warmdirs);
-  conf->system.warmdirs = g_new0 (char *, 2);
+  conf->system.warmdirs = g_new0 (char *, 3);
   conf->system.warmdirs[0] = g_strdup (root);
+  conf->system.warmdirs[1] = g_strdup (f_exp);
 
   preload_warmdirs_invalidate ();
   preload_readahead_stats_t s1, s2;
   preload_warmdirs_tick (4LL * 1024LL * 1024LL, 32UL * 1024UL * 1024UL, &s1);
 
-  /* Only f_hot1 (256KB) and f_hot2 (128KB) should be selected */
-  ASSERT_TRUE (preload_warmdirs_file_count () == 2);
-  ASSERT_TRUE (state->metrics.warmdirs_file_count == 2);
-  ASSERT_TRUE (state->metrics.warmdirs_warm_bytes >= (256UL + 128UL) * 1024UL);
+  /* f_exp (20MB, 2 slices), f_hot1 (256KB), f_hot2 (128KB) = 3 logical files, 4 extents */
+  ASSERT_TRUE (preload_warmdirs_file_count () == 3);
+  ASSERT_TRUE (state->metrics.warmdirs_file_count == 3);
+  ASSERT_TRUE (state->metrics.warmdirs_warm_bytes >= (20UL * 1024UL + 256UL + 128UL) * 1024UL);
 
-  /* Second tick within cooldown MUST probe 0 files via mincore() */
+  /* Second tick within cooldown MUST probe 0 extents via mincore() and skip all 4 extents */
   preload_warmdirs_tick (4LL * 1024LL * 1024LL, 32UL * 1024UL * 1024UL, &s2);
   ASSERT_TRUE (s2.files_probed_mincore == 0);
-  ASSERT_TRUE (s2.files_skipped_resident == 2);
+  ASSERT_TRUE (s2.files_skipped_resident == 4);
 
   /* Zero remaining I/O budget must safely no-op (never treat 0 as unlimited) */
   preload_readahead_stats_t s3;
@@ -278,10 +290,10 @@ test_warmdirs_hot_cache_warming (void)
   g_strfreev (conf->system.warmdirs);
   conf->system.warmdirs = NULL;
 
-  unlink (f_hot1); unlink (f_hot2); unlink (f_old);
+  unlink (f_hot1); unlink (f_hot2); unlink (f_old); unlink (f_exp);
   unlink (f_lock); unlink (f_log); unlink (f_jrn); unlink (f_tiny);
   rmdir (sub); rmdir (root);
-  g_free (sub); g_free (f_hot1); g_free (f_hot2); g_free (f_old);
+  g_free (sub); g_free (f_hot1); g_free (f_hot2); g_free (f_old); g_free (f_exp);
   g_free (f_lock); g_free (f_log); g_free (f_jrn); g_free (f_tiny);
   preload_disk_cleanup ();
   return TEST_PASS;
