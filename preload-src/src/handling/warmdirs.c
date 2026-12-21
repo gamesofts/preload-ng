@@ -19,7 +19,8 @@
 #define WARMDIRS_RESCAN_INTERVAL_SEC     900
 #define WARMDIRS_MAX_DEPTH               4
 #define WARMDIRS_MAX_FILES_WALKED        32768
-#define WARMDIRS_MIN_FILE_BYTES          1024UL
+#define WARMDIRS_MIN_DIR_FILE_BYTES      (16UL * 1024UL)
+#define WARMDIRS_MIN_EXPLICIT_FILE_BYTES 1024UL
 #define WARMDIRS_MAX_DIR_FILE_BYTES      (64UL * 1024UL * 1024UL)
 #define WARMDIRS_MAX_EXPLICIT_FILE_BYTES (512UL * 1024UL * 1024UL)
 #define WARMDIRS_SLICE_BYTES             (16UL * 1024UL * 1024UL)
@@ -146,7 +147,7 @@ walk_warmdir_recursive (const char *dir_path,
       continue;
     }
 
-    if ((size_t)st.st_size < WARMDIRS_MIN_FILE_BYTES ||
+    if ((size_t)st.st_size < WARMDIRS_MIN_DIR_FILE_BYTES ||
         (size_t)st.st_size > WARMDIRS_MAX_DIR_FILE_BYTES) {
       g_free (full);
       continue;
@@ -208,7 +209,7 @@ warmdirs_rescan (int64_t spare_ram_budget_kb)
           if (S_ISREG (st.st_mode)) {
             /* Explicit single file (e.g. .AppImage, global-messages-db.sqlite):
              * allow up to 512 MB and ignore maxage_days so static binaries still warm. */
-            if ((size_t)st.st_size >= WARMDIRS_MIN_FILE_BYTES &&
+            if ((size_t)st.st_size >= WARMDIRS_MIN_EXPLICIT_FILE_BYTES &&
                 (size_t)st.st_size <= WARMDIRS_MAX_EXPLICIT_FILE_BYTES) {
               warm_scan_item_t *it = g_new0 (warm_scan_item_t, 1);
               it->path = g_strdup (entry);

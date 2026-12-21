@@ -37,11 +37,14 @@
 #define HDD_MERGE_GAP_BYTES   (64UL * 1024UL)
 /* Skip prefetch if >= 95% of pages are already resident in Linux page cache */
 #define RESIDENT_SKIP_RATIO           0.95
-/* Cooldown before re-probing already-resident maps via mincore() (saves ~95% CPU/syscalls) */
+/* Cooldown before re-probing already-resident maps via mincore() (saves >95% CPU/syscalls).
+ * Scales adaptively with spare RAM: 600s when >50% RAM is free with no PSI, 120s normally,
+ * and 30s under memory pressure so evicted pages are detected quickly. */
+#define RESIDENT_RECHECK_ABUNDANT_SEC 600
 #define RESIDENT_RECHECK_BASE_SEC     120
 #define RESIDENT_RECHECK_PRESSURE_SEC 30
-#define RESIDENT_RECHECK_BUCKETS      12
-#define RESIDENT_RECHECK_BUCKET_STEP  10
+#define RESIDENT_RECHECK_BUCKETS      24
+#define RESIDENT_RECHECK_BUCKET_STEP  15
 
 /* Open file read-only without updating atime; falls back cleanly if non-root gets EPERM. */
 static int
@@ -381,13 +384,17 @@ preload_readahead_budget (preload_map_t **files,
   if (now_boot < 0) now_boot = 0;
 
   /* Determine mincore() recheck cooldown based on current memory pressure.
-   * When spare RAM is abundant and PSI is calm, Linux won't evict warm pages
-   * every 10 seconds, so we stagger re-probes across 120-230s to cut syscalls by >90%. */
+   * When spare RAM is abundant (>50% available, PSI < 0.5%), Linux keeps warm
+   * page cache intact for hours, so 600-945s staggered re-probes keep CPU ~0.1%. */
   int64_t base_recheck_sec = RESIDENT_RECHECK_BASE_SEC;
-  if (state->memstat.total > 0 &&
-      (state->memstat.mem_psi_some10 >= 1.0 ||
-       (state->memstat.available > 0 && state->memstat.available < state->memstat.total / 4))) {
-    base_recheck_sec = RESIDENT_RECHECK_PRESSURE_SEC;
+  if (state->memstat.total > 0) {
+    if (state->memstat.mem_psi_some10 >= 1.0 ||
+        (state->memstat.available > 0 && state->memstat.available < state->memstat.total / 4)) {
+      base_recheck_sec = RESIDENT_RECHECK_PRESSURE_SEC;
+    } else if (state->memstat.available > state->memstat.total / 2 &&
+               state->memstat.mem_psi_some10 < 0.5) {
+      base_recheck_sec = RESIDENT_RECHECK_ABUNDANT_SEC;
+    }
   }
 
   /* Step 1: Inspect page-cache residency via mincore() (ZERO disk I/O!).

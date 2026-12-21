@@ -257,8 +257,9 @@ test_warmdirs_hot_cache_warming (void)
   ASSERT_TRUE (fd >= 0 && write (fd, buf, 4096) == 4096);
   close (fd);
 
+  /* Small 4 KB cache fragment (< 16 KB dir floor) must be skipped to avoid tiny-file metadata bloat */
   fd = open (f_tiny, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  ASSERT_TRUE (fd >= 0 && write (fd, buf, 200) == 200);
+  ASSERT_TRUE (fd >= 0 && write (fd, buf, 4096) == 4096);
   close (fd);
 
   g_free (buf);
